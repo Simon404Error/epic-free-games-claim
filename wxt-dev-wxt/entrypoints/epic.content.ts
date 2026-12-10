@@ -159,6 +159,18 @@ export default defineContentScript({
                 await closeCurrentTab();
                 return;
             }
+            if (page.kind === 'regionLocked') {
+                // Issue #106: Epic won't sell this offer here, and nothing the
+                // user does changes that. So the tab closes at once, without
+                // being brought forward and without a "Needs you" warning, and
+                // the game is remembered so no later run opens another tab
+                // for it. Not a health problem: nothing is wrong with the
+                // extension or the store, and the warning would only nag.
+                console.warn(`[claimer] Unavailable in this region (${page.evidence}); skipping this game from now on`);
+                await markRegionLocked(page.evidence);
+                await closeCurrentTab();
+                return;
+            }
             if (page.kind !== 'get') {
                 // Not marked claimed, so the background retries it tomorrow.
                 await reportNoGetButton(page);
@@ -298,6 +310,22 @@ export default defineContentScript({
                 await browser.runtime.sendMessage({ target: 'background', action: 'epicClaimSignedOut' });
             } catch (error: unknown) {
                 console.error('[claimer] Could not report the signed-out store:', error);
+            }
+        }
+
+        // The game is not sold in this account's region (see readEpicPage's
+        // "regionLocked"): tells the background to skip it from now on, so no
+        // later run opens a tab that could only land here again. Never throws:
+        // the tab must still close after it.
+        async function markRegionLocked(evidence: string) {
+            try {
+                await browser.runtime.sendMessage({
+                    target: 'background',
+                    action: 'epicClaimRegionLocked',
+                    data: { evidence },
+                });
+            } catch (error: unknown) {
+                console.error('[claimer] Could not record the region lock:', error);
             }
         }
 

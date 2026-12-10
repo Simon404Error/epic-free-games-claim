@@ -2208,6 +2208,33 @@ describe('skipped games', () => {
     expect((await readActivityLog()).at(-1)?.text).toBe('skipped a game (epic:p/a)');
   });
 
+  // Issue #106: a claim tab that found the offer unavailable in this region
+  // reports it, and the game joins the skip list so no later run reopens a tab
+  // for a page that can only say the same thing.
+  it('records a region-locked claim tab as skipped, from the tab address', async () => {
+    const runner = Object.create(background);
+
+    await runner.handleMessage(
+      { target: 'background', action: 'epicClaimRegionLocked', data: { evidence: 'This content is currently unavailable in your platform or region.' } },
+      { url: 'https://store.epicgames.com/en-US/p/pinlody-midnight-gold-0befd9?lang=en-US' },
+    );
+
+    expect(await getSkippedGames()).toEqual({ 'epic:p/pinlody-midnight-gold-0befd9': expect.any(String) });
+    expect((await readActivityLog()).at(-1)?.text).toContain('unavailable in this region');
+  });
+
+  // The address comes from the browser, but a message with none (or one that
+  // names no product) must not skip anything.
+  it('skips nothing for a region-locked report with no product in its address', async () => {
+    const runner = Object.create(background);
+
+    await runner.handleMessage({ target: 'background', action: 'epicClaimRegionLocked', data: { evidence: 'x' } }, {});
+    await runner.handleMessage({ target: 'background', action: 'epicClaimRegionLocked', data: { evidence: 'x' } },
+      { url: 'https://store.epicgames.com/en-US/free-games' });
+
+    expect(await getSkippedGames()).toEqual({});
+  });
+
   // Regression: claimGames filtered skipped games, but IndieGala stamped its
   // attempt record before calling it, so a skipped freebie was recorded as
   // "tried less than a day ago" — a retry the run would never make.

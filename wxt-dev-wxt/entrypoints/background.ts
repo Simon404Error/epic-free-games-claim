@@ -96,6 +96,7 @@ import {
   isSkipKey,
   pruneStoredSkippedGames,
   setGameSkipped,
+  skipKey,
   withoutSkippedGames,
 } from "@/entrypoints/utils/skippedGames.ts";
 import {
@@ -840,6 +841,17 @@ export const background = {
     } else if (request.action === "bringTabToFront") {
       const tab = sender?.tab;
       if (tab?.id != null) await this.bringTabToFront(tab.id, tab.windowId);
+    } else if (request.action === "epicClaimRegionLocked") {
+      // A claim tab found the offer unavailable in this region (see
+      // epicPageState.ts). The tab's own address names the game, as for
+      // epicClaimSignedOut, so a fabricated message can't skip an arbitrary
+      // one. Recorded in the skip list, which the claim paths already honour,
+      // so no later run opens a tab that could only land on the same page.
+      const key = skipKey({ platform: Platforms.Epic, link: sender?.url ?? "" } as FreeGame);
+      if (!key) return;
+      await setGameSkipped(key, true);
+      const evidence = scrubText(String(request.data?.evidence ?? ""), 80);
+      await logActivity(`${Platforms.Epic} claim ${pageAddress(sender?.url)}: unavailable in this region${evidence ? ` (${evidence})` : ""}, so it won't be tried again`);
     } else if (request.action === "epicClaimSignedOut") {
       // A claim tab found the store signed out (see epicPageState.ts): no claim
       // tab opens until an Epic page shows the session again, and that game is
