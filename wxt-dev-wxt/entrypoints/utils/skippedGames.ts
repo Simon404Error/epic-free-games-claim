@@ -25,8 +25,15 @@ let writes: Promise<void> = Promise.resolve();
 
 function updateSkippedGames(update: (stored: SkippedGames) => SkippedGames | null): Promise<void> {
     const write = writes.then(async () => {
-        const next = update(await getSkippedGames());
-        if (next !== null) await setStorageItem(SKIPPED_GAMES_KEY, next);
+        const raw = await getStorageItem<unknown>(SKIPPED_GAMES_KEY);
+        const stored = readSkippedGames(raw);
+        const next = update(stored);
+        // A no-op prune still persists old URL identities in their new form.
+        const migrated = skipEntries(raw).some(([key]) => {
+            const normalized = normalizeSkipKey(key);
+            return normalized !== null && normalized !== key;
+        });
+        if (next !== null || migrated) await setStorageItem(SKIPPED_GAMES_KEY, next ?? stored);
     });
     // Report this failure to its caller, but let later updates keep working.
     writes = write.catch(() => undefined);
@@ -50,6 +57,9 @@ const PLATFORM_IDS: Record<Platforms, string> = {
 export function skipKey(game: FreeGame): string | null {
     const platformId = PLATFORM_IDS[game.platform];
     if (!platformId || !game.link) return null;
+    if (game.platform === Platforms.Steam) {
+        return `${platformId}:${steamProductIdentity(game.link) ?? game.link}`;
+    }
     if (game.platform === Platforms.Epic) {
         const productKey = epicProductKey(game.link);
         return productKey ? `${platformId}:${productKey}` : null;
@@ -75,6 +85,30 @@ export function skipKey(game: FreeGame): string | null {
     return `${platformId}:${game.link}`;
 }
 
+// Steam titles, slugs and tracking queries can change while the product does
+// not. Product kinds stay distinct because an app and a package may share an id.
+function steamProductIdentity(identity: string): string | null {
+    const canonical = /^(app|sub|bundle)\/(\d+)$/.exec(identity);
+    if (canonical) return `${canonical[1]}/${canonical[2].replace(/^0+(?=\d)/, "")}`;
+    try {
+        const url = new URL(identity);
+        if (url.hostname !== "store.steampowered.com" || !["https:", "http:"].includes(url.protocol)) return null;
+        const product = /^\/(app|sub|bundle)\/(\d+)(?:\/|$)/.exec(url.pathname);
+        return product ? `${product[1]}/${product[2].replace(/^0+(?=\d)/, "")}` : null;
+    } catch {
+        return null;
+    }
+}
+
+// Old popups and stored records may still send a full Steam URL. Normalize at
+// every read/write boundary so they address the same current skip and retry.
+export function normalizeSkipKey(value: unknown): string | null {
+    if (!isSkipKey(value)) return null;
+    if (!value.startsWith("steam:")) return value;
+    const identity = value.slice("steam:".length);
+    return `steam:${steamProductIdentity(identity) ?? identity}`;
+}
+
 // An offer's path on any Luna site, query dropped; null for a link outside
 // them (which the claim could not open as a claims page anyway).
 function lunaPath(link: string): string | null {
@@ -87,11 +121,32 @@ function lunaPath(link: string): string | null {
     }
 }
 
-export function readSkippedGames(stored: unknown): SkippedGames {
-    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
-    const entries = Object.entries(stored as Record<string, unknown>)
+function skipEntries(stored: unknown): [string, string][] {
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return [];
+    return Object.entries(stored as Record<string, unknown>)
         .filter((entry): entry is [string, string] => typeof entry[1] === "string");
-    return Object.fromEntries(entries);
+}
+
+function conservativeTimestamp(previous: string, next: string): string {
+    const previousDate = parseGameDate(previous);
+    const nextDate = parseGameDate(next);
+    // An incomparable old record must not become eligible for expiration just
+    // because another URL alias has a date. Otherwise keep the newest skip.
+    if (previousDate === null || nextDate === null) {
+        if (previousDate === null && nextDate === null) return previous < next ? previous : next;
+        return previousDate === null ? previous : next;
+    }
+    return previousDate.getTime() >= nextDate.getTime() ? previous : next;
+}
+
+export function readSkippedGames(stored: unknown): SkippedGames {
+    const normalized = new Map<string, string>();
+    for (const [original, timestamp] of skipEntries(stored)) {
+        const key = normalizeSkipKey(original) ?? original;
+        const previous = normalized.get(key);
+        normalized.set(key, previous === undefined ? timestamp : conservativeTimestamp(previous, timestamp));
+    }
+    return Object.fromEntries(normalized);
 }
 
 export async function getSkippedGames(): Promise<SkippedGames> {
@@ -101,7 +156,7 @@ export async function getSkippedGames(): Promise<SkippedGames> {
 // Whether the user has skipped this game.
 export function isGameSkipped(game: FreeGame, skipped: Readonly<SkippedGames>): boolean {
     const key = skipKey(game);
-    return key !== null && key in skipped;
+    return key !== null && (key in skipped || Object.keys(skipped).some((stored) => normalizeSkipKey(stored) === key));
 }
 
 // The games a claim may still open a tab for.
@@ -131,8 +186,9 @@ export function pruneSkippedGames(
         versions.push(game);
         listedByKey.set(key, versions);
     }
+    const records = platform === Platforms.Steam ? readSkippedGames(skipped) : skipped;
     return Object.fromEntries(
-        Object.entries(skipped).filter(([key, timestamp]) => {
+        Object.entries(records).filter(([key, timestamp]) => {
             if (!key.startsWith(prefix)) return true;
             const versions = listedByKey.get(key);
             if (!versions) return false;
@@ -164,10 +220,11 @@ export function clearSkippedGames(): Promise<void> {
 
 // Adds or removes one game without overwriting another concurrent update.
 export function setGameSkipped(key: string, isSkipped: boolean, now: Date = new Date()): Promise<void> {
+    const normalized = normalizeSkipKey(key) ?? key;
     return updateSkippedGames((stored) => {
         const next = {...stored};
-        if (isSkipped) next[key] = now.toISOString();
-        else delete next[key];
+        if (isSkipped) next[normalized] = now.toISOString();
+        else delete next[normalized];
         return next;
     });
 }

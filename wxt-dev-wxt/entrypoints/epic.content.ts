@@ -1,11 +1,11 @@
 import { browser } from 'wxt/browser';
-import {getStorageItem, mergeIntoStorageItem} from "@/entrypoints/hooks/useStorage.ts";
+import {getStorageItem} from "@/entrypoints/hooks/useStorage.ts";
 import {FreeGame} from "@/entrypoints/types/freeGame.ts";
 import { oncePerPageRun } from "@/entrypoints/utils/oncePerPageRun";
 import {Platforms} from "@/entrypoints/enums/platforms.ts";
 import {closeCurrentTab, onClaimMessage} from "@/entrypoints/utils/contentMessaging.ts";
 import {detectAndRecordLoginState} from "@/entrypoints/utils/loginState.ts";
-import {EPIC_CLAIMED_KEY, epicProductKey, isEpicIosGiveaway} from "@/entrypoints/utils/epicGames.ts";
+import {isEpicIosGiveaway} from "@/entrypoints/utils/epicGames.ts";
 import {HealthDetailKey, HealthProblem} from "@/entrypoints/utils/health.ts";
 import {CaptchaNotice, showCaptchaNotice} from "@/entrypoints/utils/captchaNotice.ts";
 import {markClaimResume, takeClaimResume} from "@/entrypoints/utils/claimResume.ts";
@@ -354,16 +354,12 @@ export default defineContentScript({
             }
         }
 
-        // Tells the background to stop retrying this game (see
-        // EPIC_CLAIMED_KEY). Claim tabs can finish at the same moment and this
-        // read-modify-write isn't atomic, so one record can get lost: that only
-        // costs a retry, whose tab then finds the game "In Library".
+        // Only the background writes confirmations: its queue also owns
+        // pruning, so another tab or refresh cannot overwrite this result.
         // Never throws: the tab must still close after it.
         async function markClaimed() {
-            const key = epicProductKey(location.href);
-            if (!key) return;
             try {
-                await mergeIntoStorageItem(EPIC_CLAIMED_KEY, key);
+                await browser.runtime.sendMessage({target: 'background', action: 'epicClaimResult'});
             } catch (error: unknown) {
                 console.error('[claimer] Could not record the claim:', error);
             }

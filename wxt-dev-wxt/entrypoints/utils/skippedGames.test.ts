@@ -52,7 +52,7 @@ describe('skipKey', () => {
 
   it('keys each other store by its own link, under its own platform', () => {
     expect(skipKey(game({ platform: Platforms.Steam, link: 'https://store.steampowered.com/app/1/' })))
-      .toBe('steam:https://store.steampowered.com/app/1/');
+      .toBe('steam:app/1');
     expect(skipKey(game({ platform: Platforms.GOG, link: 'https://www.gog.com/giveaway/1' })))
       .toBe('gog:https://www.gog.com/giveaway/1');
     expect(skipKey(game({ platform: Platforms.IndieGala, link: 'https://freebies.indiegala.com/leaper' })))
@@ -78,6 +78,69 @@ describe('skipKey', () => {
 
   it('gives no key to a game with no link', () => {
     expect(skipKey(game({ platform: Platforms.Steam, link: '' }))).toBeNull();
+  });
+});
+
+describe('Steam stable skip identities and migration', () => {
+  const oldAt = '2026-01-01T00:00:00.000Z';
+  const newerAt = '2026-12-01T00:00:00.000Z';
+  const steam = (link: string) => game({platform: Platforms.Steam, link});
+  const legacy = 'steam:https://store.steampowered.com/app/123/Old_Title/?snr=old';
+
+  it.each(['app', 'sub', 'bundle'])('keys a Steam %s by product kind and id, ignoring slug/query/fragment', (kind) => {
+    expect(skipKey(steam(`https://store.steampowered.com/${kind}/123/Old_Title/?snr=old#offer`))).toBe(`steam:${kind}/123`);
+    expect(skipKey(steam(`https://store.steampowered.com/${kind}/123/New_Title/?snr=new`))).toBe(`steam:${kind}/123`);
+  });
+
+  it('keeps app, sub and bundle apart and retains the old rule for unknown pages', () => {
+    expect(['app', 'sub', 'bundle'].map(kind => skipKey(steam(`https://store.steampowered.com/${kind}/123/`))))
+      .toEqual(['steam:app/123', 'steam:sub/123', 'steam:bundle/123']);
+    for (const link of ['https://store.steampowered.com/sale/event', 'https://example.com/app/123/', 'not a URL']) {
+      expect(skipKey(steam(link))).toBe(`steam:${link}`);
+    }
+  });
+
+  it('reads legacy aliases as canonical keys without changing other platforms', () => {
+    expect(readSkippedGames({[legacy]: oldAt, 'steam:sub/123': newerAt, 'epic:p/a': oldAt}))
+      .toEqual({'steam:app/123': oldAt, 'steam:sub/123': newerAt, 'epic:p/a': oldAt});
+  });
+
+  it('keeps the latest reliable skip when aliases collide, independent of order', () => {
+    const entries = [[legacy, oldAt], ['steam:app/123', newerAt]];
+    for (const list of [entries, [...entries].reverse()]) {
+      expect(readSkippedGames(Object.fromEntries(list))).toEqual({'steam:app/123': newerAt});
+    }
+  });
+
+  it.each(['invalid timestamp', '', '1970-01-01T00:00:00.000Z'])('conservatively retains incomparable alias timestamp %s', (invalid) => {
+    const entries = [[legacy, invalid], ['steam:app/123', newerAt]];
+    for (const list of [entries, [...entries].reverse()]) {
+      const normalized = readSkippedGames(Object.fromEntries(list));
+      expect(normalized).toEqual({'steam:app/123': invalid});
+      expect(pruneSkippedGames(normalized, Platforms.Steam, [steam('https://store.steampowered.com/app/123/?snr=new')]))
+        .toEqual(normalized);
+    }
+  });
+
+  it('matches legacy records when filtering a changed URL before a storage migration', () => {
+    const current = steam('https://store.steampowered.com/app/123/New_Title/?snr=new');
+    expect(isGameSkipped(current, {[legacy]: oldAt})).toBe(true);
+    expect(withoutSkippedGames([current], {[legacy]: oldAt})).toEqual([]);
+    expect(pruneSkippedGames({[legacy]: oldAt}, Platforms.Steam, [current])).toEqual({'steam:app/123': oldAt});
+  });
+
+  it('writes a canonical key and removes all legacy aliases through an old popup message key', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, {[legacy]: oldAt, 'steam:app/123': newerAt, 'epic:p/a': oldAt});
+    await setGameSkipped(legacy, false);
+    expect(await getStorageItem(SKIPPED_GAMES_KEY)).toEqual({'epic:p/a': oldAt});
+    await setGameSkipped(legacy, true, new Date(newerAt));
+    expect(await getStorageItem(SKIPPED_GAMES_KEY)).toEqual({'epic:p/a': oldAt, 'steam:app/123': newerAt});
+  });
+
+  it('persists legacy migration even when pruning keeps every logical entry', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, {[legacy]: oldAt, 'epic:p/a': oldAt});
+    await pruneStoredSkippedGames(Platforms.Steam, [steam('https://store.steampowered.com/app/123/?snr=new')]);
+    expect(await getStorageItem(SKIPPED_GAMES_KEY)).toEqual({'steam:app/123': oldAt, 'epic:p/a': oldAt});
   });
 });
 
