@@ -1189,6 +1189,13 @@ export const background = {
     const game = lookup.game;
     if (!game || lookup.isClaimed || !shouldClaim) return;
 
+    // A skipped giveaway gets no tab, and no attempt recorded either: stamping
+    // gogClaimAttempt would only matter for a claim that isn't going to happen.
+    if (isGameSkipped(game, await getSkippedGames())) {
+      await logActivity(`${Platforms.GOG}: skipped, so no claim tab opened`);
+      return;
+    }
+
     // At most one claim tab per giveaway a day: the status only flips once
     // GOG has the claim, so a failing claim would otherwise reopen it every
     // run. `force` (manual claim) skips that.
@@ -1273,9 +1280,13 @@ export const background = {
     if (unreadable.length > 0) {
       await logActivity(`${Platforms.IndieGala}: ${unreadable.length} listed ${unreadable.length === 1 ? "freebie links" : "freebies link"} outside freebies.indiegala.com, not claimed`);
     }
+    // Left out before the attempt is recorded, as for Epic: a skipped freebie
+    // must not be counted as one this run tried, or the activity log would
+    // report a retry that never opens a tab.
+    const skipped = await getSkippedGames();
     const pending = listed.filter((game) => {
       const slug = indieGalaFreebieSlug(game.link);
-      return slug !== null && !claimedSlugs.includes(slug);
+      return slug !== null && !claimedSlugs.includes(slug) && !isGameSkipped(game, skipped);
     });
     const now = new Date();
     const attempts = (await getStorageItem<ClaimAttempts>(INDIEGALA_CLAIM_ATTEMPTS_KEY)) ?? {};
@@ -1519,7 +1530,12 @@ export const background = {
     const granted = await this.readGrantedAccess();
     const accessible = [...readAllowedExternalPlatforms(stored)]
         .filter((platform) => hasAccessFor(EXTERNAL_PLATFORM_STORAGE_KEYS[platform], granted));
-    const unclaimed = selectClaimableOffers(offers, new Set(accessible));
+    // Same reasoning as Epic's and IndieGala's: filtered before the attempt is
+    // recorded, so a skipped offer is never stamped as tried.
+    const unclaimed = withoutSkippedGames(
+        selectClaimableOffers(offers, new Set(accessible)),
+        await getSkippedGames()
+    );
     const now = new Date();
     const attempts = (await getStorageItem<ClaimAttempts>("primeGamingClaimAttempts")) ?? {};
     const toClaim = force ? unclaimed : excludeRecentlyAttempted(unclaimed, attempts, now);

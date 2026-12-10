@@ -19,7 +19,7 @@ import { NetworkError, StoreChangedError } from '../utils/network';
 import { LUNA_REGION_CHECKED_AT_KEY, PRIME_REGIONAL_HOST_KEY } from '../utils/primeGamingApi';
 import { WHATS_NEW_SEEN_KEY, WHATS_NEW_VERSION } from '../utils/whatsNew';
 import { readActivityLog } from '../utils/activityLog';
-import { SKIPPED_GAMES_KEY, getSkippedGames } from '../utils/skippedGames';
+import { SKIPPED_GAMES_KEY, getSkippedGames, skipKey } from '../utils/skippedGames';
 
 // Passthrough spies: only the recheckLogins suite swaps in answers.
 vi.mock('../utils/gogGiveaway', async (importOriginal) => {
@@ -2206,6 +2206,44 @@ describe('skipped games', () => {
     await runner.handleMessage({ target: 'background', action: 'setGameSkipped', data: { key: 'epic:p/a', skipped: true } });
 
     expect((await readActivityLog()).at(-1)?.text).toBe('skipped a game (epic:p/a)');
+  });
+
+  // Regression: claimGames filtered skipped games, but IndieGala stamped its
+  // attempt record before calling it, so a skipped freebie was recorded as
+  // "tried less than a day ago" — a retry the run would never make.
+  it('does not record a skipped IndieGala freebie as attempted', async () => {
+    vi.stubGlobal('fetch', respondWith(200, indieGalaFreebiesPage(true, [['leaper', 'Leaper']])));
+    await setStorageItem(SKIPPED_GAMES_KEY, {
+      'indiegala:https://freebies.indiegala.com/leaper': new Date().toISOString(),
+    });
+    const runner = Object.create(background);
+    const claimed: string[] = [];
+    runner.claimGames = async (games: { title: string }[]) => { claimed.push(...games.map((g) => g.title)); };
+
+    await runner.getIndieGalaGamesList(true);
+
+    expect(claimed).toEqual([]);
+    // The record is still written (updateClaimAttempts always writes), but the
+    // skipped freebie must not be in it.
+    expect(await getStorageItem('indieGalaClaimAttempts')).toEqual({});
+  });
+
+  // Same, for GOG: the giveaway is skipped, so no tab and no gogClaimAttempt
+  // stamp that would later suppress a real attempt.
+  it('does not record a skipped GOG giveaway as attempted', async () => {
+    vi.stubGlobal('fetch', gogRespondWith(200, '{"isClaimed":false}'));
+    const listed = await fetchGiveaway(fetch as never);
+    expect(listed.game).not.toBeNull();
+    await setStorageItem(SKIPPED_GAMES_KEY, { [skipKey(listed.game!)!]: new Date().toISOString() });
+    const runner = Object.create(background);
+    const claimed: string[] = [];
+    runner.claimGames = async (games: { title: string }[]) => { claimed.push(...games.map((g) => g.title)); };
+
+    await runner.getGogGamesList(true);
+
+    expect(claimed).toEqual([]);
+    expect(await getStorageItem('gogClaimAttempt')).toBeNull();
+    expect((await readActivityLog()).at(-1)?.text).toBe('GOG: skipped, so no claim tab opened');
   });
 });
 
