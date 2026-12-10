@@ -7,6 +7,8 @@ import {MessageRequest} from "@/entrypoints/types/messageRequest.ts";
 import PlatformFilter, {ALL_PLATFORMS} from "@/entrypoints/components/PlatformFilter.tsx";
 import {Platforms} from "@/entrypoints/enums/platforms.ts";
 import {EPIC_CLAIMED_KEY, withEpicClaimStatus} from "@/entrypoints/utils/epicGames.ts";
+import {INDIEGALA_CLAIMED_KEY} from "@/entrypoints/utils/indieGalaGiveaway.ts";
+import {withIndieGalaClaimStatus} from "@/entrypoints/utils/indieGalaClaimStatus.ts";
 import {withoutEnded} from "@/entrypoints/utils/gameDates.ts";
 import {readSkippedGames, skipKey, SKIPPED_GAMES_KEY} from "@/entrypoints/utils/skippedGames.ts";
 import {t} from "@/entrypoints/utils/i18n.ts";
@@ -21,7 +23,9 @@ function GamesList() {
     const epicClaimed = useStorageValue<string[]>(EPIC_CLAIMED_KEY);
     const epicGames = withEpicClaimStatus(listedEpicGames, epicClaimed ?? []);
     const gogGames = useStorageValue<FreeGame[]>("gogGames") ?? [];
-    const indieGalaGames = useStorageValue<FreeGame[]>("indieGalaGames") ?? [];
+    const listedIndieGalaGames = useStorageValue<FreeGame[]>("indieGalaGames") ?? [];
+    const indieGalaClaimed = useStorageValue<string[]>(INDIEGALA_CLAIMED_KEY);
+    const indieGalaGames = withIndieGalaClaimStatus(listedIndieGalaGames, indieGalaClaimed ?? []);
     const primeGamingGames = useStorageValue<FreeGame[]>("primeGamingGames") ?? [];
     // Read-only and live too: the toggle handler writes it through the
     // background, and this must show the answer without a reopen.
