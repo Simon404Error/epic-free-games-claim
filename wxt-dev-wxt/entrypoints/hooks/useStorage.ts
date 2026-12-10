@@ -36,8 +36,24 @@ export function useStorageValue<T>(key: string, storageType: StorageValues = Sto
     const [value, setValue] = useState<T | null>(null);
 
     useEffect(() => {
-        void storage.getItem<T>(storageKey).then((stored) => setValue(stored ?? null));
-        return storage.watch<T>(storageKey, (next) => setValue(next ?? null));
+        let active = true;
+        let changed = false;
+        const unwatch = storage.watch<T>(storageKey, (next) => {
+            if (!active) return;
+            changed = true;
+            setValue(next ?? null);
+        });
+        // A notification is newer than the initial snapshot, even when that
+        // read resolves later. Cleanup also invalidates a previous key's read.
+        void storage.getItem<T>(storageKey).then((stored) => {
+            if (active && !changed) setValue(stored ?? null);
+        }).catch((error: unknown) => {
+            if (active && !changed) console.warn("Could not read storage value:", error);
+        });
+        return () => {
+            active = false;
+            unwatch();
+        };
     }, [storageKey]);
 
     return value;
