@@ -62,6 +62,25 @@ describe('addPendingRedemption / removePendingRedemption', () => {
         expect(stored?.map((e) => e.code)).toEqual(['BBB']);
     });
 
+    it('preserves distinct fallback codes written at the same time', async () => {
+        await Promise.all([
+            addPendingRedemption(makeEntry({code: 'AAA'})),
+            addPendingRedemption(makeEntry({code: 'BBB'})),
+        ]);
+        const stored = await getStorageItem<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY);
+        expect(stored?.map((entry) => entry.code).sort()).toEqual(['AAA', 'BBB']);
+    });
+
+    it('does not resurrect a removed code when another fallback is added concurrently', async () => {
+        await addPendingRedemption(makeEntry({code: 'AAA'}));
+        await Promise.all([
+            removePendingRedemption('AAA'),
+            addPendingRedemption(makeEntry({code: 'BBB'})),
+        ]);
+        const stored = await getStorageItem<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY);
+        expect(stored?.map((entry) => entry.code)).toEqual(['BBB']);
+    });
+
     it('removing a code that was never added is a safe no-op', async () => {
         await expect(removePendingRedemption('NEVER-ADDED')).resolves.toBeUndefined();
     });

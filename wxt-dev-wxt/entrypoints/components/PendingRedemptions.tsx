@@ -1,5 +1,6 @@
 import {useState} from "react";
-import {useStorage} from "@/entrypoints/hooks/useStorage.ts";
+import {useStorageValue} from "@/entrypoints/hooks/useStorage.ts";
+import {removePendingRedemption} from "@/entrypoints/utils/pendingRedemptionMessages.ts";
 import {
     PENDING_REDEMPTIONS_STORAGE_KEY,
     PendingRedemption,
@@ -21,7 +22,7 @@ function codelessText(entry: PendingRedemption): { hint: string; link: string } 
 // recordRedeemFallback in pendingRedemptions.ts. Renders nothing when empty,
 // so this is invisible on the common path where auto-redeem just works.
 function PendingRedemptions() {
-    const [pending, setPending] = useStorage<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY, []);
+    const pending = useStorageValue<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY) ?? [];
     const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
     if (pending.length === 0) return null;
@@ -37,7 +38,7 @@ function PendingRedemptions() {
     }
 
     function handleDismiss(key: string) {
-        setPending(pending.filter((entry) => pendingRedemptionKey(entry) !== key));
+        void removePendingRedemption(key);
     }
 
     return (

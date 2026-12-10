@@ -1,6 +1,5 @@
+import {browser} from "wxt/browser";
 import {oncePerPageRun} from "@/entrypoints/utils/oncePerPageRun.ts";
-import {closeCurrentTab} from "@/entrypoints/utils/contentMessaging.ts";
-import {getStorageItem, setStorageItem} from "@/entrypoints/hooks/useStorage.ts";
 import {
     extractRedeemCodeParam,
     extractRedeemTitleParam,
@@ -9,11 +8,9 @@ import {
     setControlledInputValue,
     submitRedeemCode,
 } from "@/entrypoints/utils/redeemCode.ts";
-import {recordRedeemFallback, removePendingRedemption} from "@/entrypoints/utils/pendingRedemptions.ts";
-import {incrementCounter, realClick, wait, waitForMatch, waitForPageLoad} from "@/entrypoints/utils/helpers.ts";
+import {recordRedeemFallback} from "@/entrypoints/utils/pendingRedemptionMessages.ts";
+import {realClick, wait, waitForMatch, waitForPageLoad} from "@/entrypoints/utils/helpers.ts";
 import {runtimeContentScriptOptions} from "@/entrypoints/utils/runtimeContentScripts.ts";
-
-const PENDING_CODE_STORAGE_KEY = "pendingMicrosoftRedeemCode";
 
 interface StashedRedeemCode {
     code: string;
@@ -35,10 +32,11 @@ const { matches, runAt, allFrames, registration } = runtimeContentScriptOptions(
 // parent frame's URL (or vice versa) due to the browser's same-origin policy.
 // So this one script plays two different roles depending on which of the two
 // matched origins it's actually running in: the account.microsoft.com
-// instance (top frame) just stashes the code in extension storage — shared
-// across frames, unlike page state — and the www.microsoft.com instance
+// instance (top frame) saves the code pending and asks the background to
+// stash it under the browser-supplied tab id. The www.microsoft.com instance
 // (inside the iframe, hence allFrames in its RUNTIME_CONTENT_SCRIPTS entry)
-// polls for it and does the actual fill-and-submit.
+// polls the background for that same tab's one-time handoff. A shared storage
+// slot would let overlapping claim tabs consume each other's codes.
 export default defineContentScript({
     matches, runAt, allFrames, registration,
     main(_: any) {
@@ -56,8 +54,15 @@ export default defineContentScript({
             const code = extractRedeemCodeParam(location.search);
             if (!code) return;
             const title = extractRedeemTitleParam(location.search) ?? "Windows game";
-            const stashed: StashedRedeemCode = { code, title, redeemUrl: location.href };
-            await setStorageItem(PENDING_CODE_STORAGE_KEY, stashed);
+            try {
+                // The iframe can fail to load, or the background can restart
+                // before it takes the code. Save it before that handoff.
+                await recordRedeemFallback(code, "Windows", title, location.href);
+                const stashed = await browser.runtime.sendMessage({ target: "background", action: "stashMicrosoftRedeemCode" });
+                if (stashed !== true) console.warn("[microsoft] couldn't hand the code to the redeem frame; keeping it pending");
+            } catch (error: unknown) {
+                console.error("[microsoft] couldn't hand the code to the redeem frame:", error);
+            }
         }
 
         // The two frames load independently, so the iframe's script can easily
@@ -66,8 +71,14 @@ export default defineContentScript({
         async function waitForStashedCode(timeoutMs = 10000, pollIntervalMs = 250): Promise<StashedRedeemCode | null> {
             const deadline = Date.now() + timeoutMs;
             while (Date.now() < deadline) {
-                const stashed = await getStorageItem<StashedRedeemCode>(PENDING_CODE_STORAGE_KEY);
-                if (stashed) return stashed;
+                try {
+                    const stashed: StashedRedeemCode | null = await browser.runtime.sendMessage({
+                        target: "background", action: "takeMicrosoftRedeemCode",
+                    });
+                    if (stashed) return stashed;
+                } catch (error: unknown) {
+                    console.warn("[microsoft] couldn't read the code handoff:", error);
+                }
                 await wait(pollIntervalMs);
             }
             return null;
@@ -76,10 +87,8 @@ export default defineContentScript({
         async function redeemStashedCode() {
             const stashed = await waitForStashedCode();
             if (!stashed) return;
+            // The background consumed only this tab's handoff atomically.
             const { code, title, redeemUrl } = stashed;
-            // Consumed immediately so a later, unrelated visit to this same
-            // Microsoft Store checkout frame never picks up a stale code.
-            await setStorageItem(PENDING_CODE_STORAGE_KEY, null);
 
             try {
                 await waitForPageLoad();
@@ -101,17 +110,15 @@ export default defineContentScript({
                     wait,
                 );
 
+                // A disappearing button is only a candidate signal: Next can
+                // unmount while the Confirm route loads, or an error can replace
+                // the form. Until Microsoft's success screen has a verified
+                // contract, keep the code and the page even after this hint.
+                // A genuinely completed redeem may remain pending for the user
+                // to dismiss, but an unfinished one must never be discarded.
                 if (outcome === "redeemed") {
-                    await incrementCounter();
-                    // Clears any earlier failed attempt's leftover entry for
-                    // this same code, now that it's actually been redeemed.
-                    await removePendingRedemption(code);
-                    await closeCurrentTab();
-                    return;
+                    console.warn("[microsoft] redeem form finished without positive confirmation; keeping the code pending");
                 }
-
-                // "not-redeemed": leave the tab open so the user can finish it
-                // themselves — same fallback as the GOG redeem flow.
                 await recordRedeemFallback(code, "Windows", title, redeemUrl);
             } catch (error: unknown) {
                 console.error("[microsoft] redeem attempt failed:", error);

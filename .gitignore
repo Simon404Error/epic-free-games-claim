@@ -1,7 +1,29 @@
 /.idea
 /wxt-dev-wxt/.wxt
-/wxt-dev-wxt/dist
-/wxt-dev-wxt/node_modules
-/wxt-dev-wxt/node_modules
-/node_modules
+
+# Dependencies, generated output and local task files
+/temp/
+/node_modules/
+/wxt-dev-wxt/node_modules/
+/wxt-dev-wxt/dist/
+__pycache__/
+*.pyc
+*.log
+*.tmp
+*.bak.*
+
+# Local settings and credentials; examples remain reviewable
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.key
+*.pem
+*.pfx
+id_rsa*
+
+# Operating system files
+Thumbs.db
+desktop.ini
+*.lnk
 .DS_Store

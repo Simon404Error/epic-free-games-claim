@@ -116,6 +116,58 @@ describe('skip/restore message ordering', () => {
   });
 });
 
+describe('skip/restore transaction snapshots', () => {
+  it('does not consume a Steam retry without claiming when a refresh starts before the restore clears its skip', async () => {
+    await setStorageItem('steamGames', [a,b]);
+    await setGameSkipped(keyA, true);
+    const {instance, opened} = runner();
+    const entered = barrier();
+    const release = barrier();
+    const originalSet = fakeBrowser.storage.local.set.bind(fakeBrowser.storage.local);
+    let blocked = false;
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set').mockImplementation(async (items: Record<string, unknown>) => {
+      if (!blocked && Object.hasOwn(items, 'skippedGames') && Object.keys(items.skippedGames as object).length === 0) {
+        blocked = true;
+        entered.resolve();
+        await release.promise;
+      }
+      await originalSet(items);
+    });
+    const restoring = instance.handleMessage({target: 'background', action: 'setGameSkipped', data: {key: keyA, skipped: false}});
+    await entered.promise;
+    const claim = instance.claimGames.bind(instance);
+    instance.claimGames = async (...args) => {await claim(...args); release.resolve(); await restoring;};
+    const refresh = instance.getSteamGamesList(true);
+    try {
+      // Drain all unblocked work before finishing the restore. The refresh
+      // either waits for its snapshot or reaches a claim that still sees Skip.
+      await drain();
+      release.resolve();
+      await Promise.all([restoring, refresh]);
+      await instance.getSteamGamesList(true);
+      expect(opened).toEqual([a.link]);
+      expect(await getSkippedGames()).toEqual({});
+      expect((await getStorageItem<(FreeGame & {retryAfterSkip?: string})[]>('steamGames'))?.some(game => game.retryAfterSkip)).toBe(false);
+    } finally {release.resolve(); await Promise.allSettled([restoring, refresh]); set.mockRestore();}
+  });
+
+  it('keeps a later region-locked skip while bulk restore is waiting for its Steam write', async () => {
+    await setStorageItem('steamGames', [a]);
+    await setGameSkipped(keyA, true);
+    const {instance} = runner();
+    const {entered, release, set} = blockFirstSteamWrite();
+    const restoring = instance.handleMessage({target: 'background', action: 'clearSkippedGames'});
+    await entered.promise;
+    const region = instance.handleMessage({target: 'background', action: 'epicClaimRegionLocked'}, {url: 'https://store.epicgames.com/en-US/p/region-locked'});
+    try {
+      await drain();
+      release.resolve();
+      await Promise.all([restoring, region]);
+      expect(Object.keys(await getSkippedGames())).toEqual(['epic:p/region-locked']);
+    } finally {release.resolve(); await Promise.allSettled([restoring, region]); set.mockRestore();}
+  });
+});
+
 describe('serializeSkippedGameMessage', () => {
   it('keeps invocation order and returns each result without poisoning the queue on failure', async () => {
     const entered = barrier();

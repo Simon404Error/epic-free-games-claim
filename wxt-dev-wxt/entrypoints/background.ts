@@ -1,6 +1,8 @@
 import {MessageRequest} from "@/entrypoints/types/messageRequest.ts";
 import {updateClaimRecords} from "@/entrypoints/utils/claimRecords.ts";
 import {serializeSkippedGameMessage} from "@/entrypoints/utils/skippedGameMessages.ts";
+import {applyPendingRedemptionMutation, isPendingRedemption} from "@/entrypoints/utils/pendingRedemptions.ts";
+import {stashMicrosoftRedeemCode, takeMicrosoftRedeemCode} from "@/entrypoints/utils/microsoftRedeemHandoff.ts";
 import {getStorageItem, getStorageItems, setStorageItem} from "@/entrypoints/hooks/useStorage.ts";
 import {FreeGame} from "@/entrypoints/types/freeGame.ts";
 import {Platforms} from "@/entrypoints/enums/platforms.ts";
@@ -806,7 +808,21 @@ export const background = {
   async handleMessage(request: MessageRequest, sender?: Browser.runtime.MessageSender) {
     if (request.target !== "background") return;
 
-    if (request.action === "claim") {
+    if (request.action === "addPendingRedemption") {
+      if (!sender?.id || sender.id !== browser.runtime.id || !isPendingRedemption(request.data?.entry)) return {ok: false};
+      await applyPendingRedemptionMutation({action: "add", entry: request.data.entry});
+      return {ok: true};
+    } else if (request.action === "removePendingRedemption") {
+      if (!sender?.id || sender.id !== browser.runtime.id || typeof request.data?.key !== "string") return {ok: false};
+      await applyPendingRedemptionMutation({action: "remove", key: request.data.key});
+      return {ok: true};
+    } else if (request.action === "stashMicrosoftRedeemCode") {
+      if (!sender?.id || sender.id !== browser.runtime.id) return false;
+      return await stashMicrosoftRedeemCode(sender);
+    } else if (request.action === "takeMicrosoftRedeemCode") {
+      if (!sender?.id || sender.id !== browser.runtime.id) return null;
+      return await takeMicrosoftRedeemCode(sender);
+    } else if (request.action === "claim") {
       await this.unlessRunning(async () => {
         await this.clearGamesList();
         await this.getFreeGamesList(true, undefined, "Claim now");
@@ -907,9 +923,11 @@ export const background = {
       // so no later run opens a tab that could only land on the same page.
       const key = skipKey({ platform: Platforms.Epic, link: sender?.url ?? "" } as FreeGame);
       if (!key) return;
-      await setGameSkipped(key, true);
-      const evidence = scrubText(String(request.data?.evidence ?? ""), 80);
-      await logActivity(`${Platforms.Epic} claim ${pageAddress(sender?.url)}: unavailable in this region${evidence ? ` (${evidence})` : ""}, so it won't be tried again`);
+      await serializeSkippedGameMessage(async () => {
+        await setGameSkipped(key, true);
+        const evidence = scrubText(String(request.data?.evidence ?? ""), 80);
+        await logActivity(`${Platforms.Epic} claim ${pageAddress(sender?.url)}: unavailable in this region${evidence ? ` (${evidence})` : ""}, so it won't be tried again`);
+      });
     } else if (request.action === "epicClaimSignedOut") {
       // The first run after sign-in retries this game. Forgetting attempts
       // shares the store's queue with stamping, so two tabs cannot undo it.
@@ -1243,7 +1261,12 @@ export const background = {
       await pruneStoredSkippedGames(Platforms.Steam, []);
       return;
     }
-    const currFreeGames = (await getStorageItem<SteamListedGame[]>("steamGames")) ?? [];
+    // A restore writes its retry token before clearing its skip. Wait for that
+    // short command before taking the token snapshot: otherwise this refresh
+    // could skip the tab, then consume the token after the skip was cleared.
+    const currFreeGames = await serializeSkippedGameMessage(async () =>
+        (await getStorageItem<SteamListedGame[]>("steamGames")) ?? []
+    );
     const restored = pendingSteamRestores(currFreeGames);
     const owned = await this.loadSteamOwnedApps();
     // Without an answer the last known marks stand, rather than every game

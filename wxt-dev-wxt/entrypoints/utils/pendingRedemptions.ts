@@ -72,31 +72,53 @@ export async function copyToClipboardBestEffort(text: string, timeoutMs = CLIPBO
     }
 }
 
-// Never throws: this is itself the last-resort fallback for when auto-redeem
-// didn't go through (not signed in, captcha, unrecognized markup, an
-// unexpected exception, ...), so it must never become a second failure that
-// loses the code entirely.
+export type PendingRedemptionMutation =
+    | {action: "add"; entry: PendingRedemption}
+    | {action: "remove"; key: string};
+
+export function isPendingRedemption(value: unknown): value is PendingRedemption {
+    if (value === null || typeof value !== "object") return false;
+    const entry = value as Record<string, unknown>;
+    return typeof entry.code === "string" && typeof entry.title === "string"
+        && typeof entry.redeemUrl === "string" && entry.redeemUrl.startsWith("https://")
+        && typeof entry.addedAt === "string" && Number.isFinite(Date.parse(entry.addedAt))
+        && ["GOG", "Windows", "Legacy", "Steam", "IndieGala"].includes(entry.platform as string)
+        && (entry.reason === undefined || typeof entry.reason === "string")
+        && (entry.reasonKey === undefined || PENDING_REASON_KEYS.includes(entry.reasonKey as PendingReasonKey));
+}
+
+// All contexts send mutations to the background, whose one module instance
+// owns this short queue. Content scripts must use pendingRedemptionMessages.ts:
+// a queue inside each tab would still allow their array snapshots to collide.
+let pendingWrite: Promise<void> = Promise.resolve();
+export function applyPendingRedemptionMutation(mutation: PendingRedemptionMutation): Promise<void> {
+    const result = pendingWrite.then(async () => {
+        const existing = (await getStorageItem<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY)) ?? [];
+        const key = mutation.action === "add" ? pendingRedemptionKey(mutation.entry) : mutation.key;
+        if (!key) return;
+        const retained = existing.filter((item) => pendingRedemptionKey(item) !== key);
+        await setStorageItem(PENDING_REDEMPTIONS_STORAGE_KEY,
+            mutation.action === "add" ? [...retained, mutation.entry] : retained);
+    });
+    pendingWrite = result.catch(() => {});
+    return result;
+}
+
+// Background-only helpers retain the fallback's never-throw contract.
 export async function addPendingRedemption(entry: PendingRedemption): Promise<void> {
     try {
-        const existing = (await getStorageItem<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY)) ?? [];
-        // Replace rather than duplicate if this exact code is already pending
-        // (e.g. a retried claim run hitting the same still-unredeemed code).
-        const deduped = existing.filter((item) => pendingRedemptionKey(item) !== pendingRedemptionKey(entry));
-        await setStorageItem(PENDING_REDEMPTIONS_STORAGE_KEY, [...deduped, entry]);
+        await applyPendingRedemptionMutation({action: "add", entry});
     } catch (error: unknown) {
         console.error("[pendingRedemptions] failed to persist a pending redemption:", error);
     }
 }
 
-export async function removePendingRedemption(code: string): Promise<void> {
-    // An empty code would match every code-less entry (see recordMissingCode).
-    if (!code) return;
+export async function removePendingRedemption(key: string): Promise<void> {
+    // Empty keys must not remove code-less entries. The popup passes an offer's
+    // URL to dismiss one of those deliberately; redeem scripts pass its code.
+    if (!key) return;
     try {
-        const existing = (await getStorageItem<PendingRedemption[]>(PENDING_REDEMPTIONS_STORAGE_KEY)) ?? [];
-        await setStorageItem(
-            PENDING_REDEMPTIONS_STORAGE_KEY,
-            existing.filter((item) => item.code !== code),
-        );
+        await applyPendingRedemptionMutation({action: "remove", key});
     } catch (error: unknown) {
         console.error("[pendingRedemptions] failed to remove a pending redemption:", error);
     }
