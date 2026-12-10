@@ -1048,7 +1048,9 @@ export const background = {
     const listed = mergeEpicGames(curated, extras.games);
     if (listed.length > curated.length) await setStorageItem("epicGames", listed);
 
-    if (shouldClaim) await this.claimEpicGames(listed, force, extras.failures.length === 0);
+    if (shouldClaim) {
+      await this.claimEpicGames(listed, force, extras.failures.length === 0, [...curated, ...extras.games]);
+    }
     // Last: a failed extra source costs neither the listing nor the claims
     // of the rest, yet still shows as Epic's health problem.
     if (extras.failures.length > 0) throw extras.failures[0];
@@ -1099,7 +1101,12 @@ export const background = {
   // `isComplete` is false when a source failed this run (see
   // getEpicGamesList): its games aren't listed, yet their records stand, or
   // a game already claimed would get a claim tab again once it's back.
-  async claimEpicGames(listed: FreeGame[], force: boolean, isComplete: boolean = true) {
+  async claimEpicGames(
+      listed: FreeGame[],
+      force: boolean,
+      isComplete: boolean = true,
+      skipCandidates: readonly FreeGame[] = listed
+  ) {
     const listedKeys = new Set(listed.map((game) => epicProductKey(game.link)));
     const storedClaimed = (await getStorageItem<string[]>(EPIC_CLAIMED_KEY)) ?? [];
     // Pruned to what's still free, so the record can't grow forever.
@@ -1109,7 +1116,9 @@ export const background = {
     // Same pruning, same reason, for the games the user skipped: an entry
     // outlives its giveaway otherwise, and says nothing about the game when
     // it is free again (see skippedGames.ts).
-    if (isComplete) await pruneStoredSkippedGames(Platforms.Epic, listed);
+    // Keep every source version for expiration: a copy with an unknown or old
+    // start must retain the skip even when display/claims merge it away.
+    if (isComplete) await pruneStoredSkippedGames(Platforms.Epic, skipCandidates);
 
     if (!force && (await getStorageItem<LoginState>(LOGIN_STATE_KEYS[Platforms.Epic])) === false) {
       await logActivity(`${Platforms.Epic}: signed out, so no claim tab opened`);

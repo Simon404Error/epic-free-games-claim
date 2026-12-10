@@ -3663,6 +3663,132 @@ describe('Epic sales and mobile giveaways', () => {
   });
 });
 
+describe('Epic skip pruning across source merges', () => {
+  const slug = 'bread-and-fred-1db362';
+  const key = `epic:p/${slug}`;
+  const skippedAt = '2026-01-01T12:00:00.000Z';
+  const laterStart = '2026-12-01T00:00:00.000Z';
+
+  beforeEach(() => {
+    fakeBrowser.reset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function datedSales(...starts: (string | undefined)[]): EpicAnswer {
+    return () => new Response(JSON.stringify({
+      data: { Catalog: { searchStore: { elements: starts.map((startDate) => ({
+        ...saleElement(slug),
+        promotions: { promotionalOffers: [{ promotionalOffers: [{ startDate, endDate: '2027-01-01T00:00:00Z' }] }] },
+      })) } } },
+    }));
+  }
+
+  function wiringRunner() {
+    const runner = Object.create(background) as typeof background;
+    runner.fetchStore = (input: RequestInfo | URL, init?: RequestInit) => fetchWithRetry(input, init, []);
+    runner.openEpicProductKeys = async () => new Set<string>();
+    const opened = vi.fn(async (_url: string, _action: string) => {});
+    runner.openTabAndSendActionToContent = opened;
+    return { runner, opened };
+  }
+
+  async function expectSkippedWithoutClaim(opened: ReturnType<typeof wiringRunner>['opened']) {
+    expect(await getSkippedGames()).toEqual({ [key]: skippedAt });
+    expect(opened).not.toHaveBeenCalled();
+    expect(await getStorageItem('epicClaimAttempts')).toEqual({});
+    expect((await getStorageItem<{ link: string }[]>('epicGames'))?.map((game) => game.link))
+      .toEqual([epicLink(slug)]);
+  }
+
+  // The curated version starts after this skip. A second version must still
+  // participate in pruning even though the popup and claim list keep one card.
+  it.each([
+    undefined,
+    '1970-01-01T00:00:00.000Z',
+    '2025-12-01T00:00:00.000Z',
+    skippedAt,
+  ])('retains a skip when the same product from sales has an unknown or old start (%s)', async (startDate) => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { [key]: skippedAt });
+    vi.stubGlobal('fetch', epicSources({ curated: curatedAnswer(slug), sales: datedSales(startDate) }));
+    const { runner, opened } = wiringRunner();
+
+    await runner.getEpicGamesList(true);
+
+    await expectSkippedWithoutClaim(opened);
+  });
+
+  it('keeps every version from one extra source before the display merge', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { [key]: skippedAt });
+    vi.stubGlobal('fetch', epicSources({ curated: curatedAnswer(slug), sales: datedSales(laterStart, undefined) }));
+    const { runner, opened } = wiringRunner();
+
+    await runner.getEpicGamesList(true);
+
+    await expectSkippedWithoutClaim(opened);
+  });
+
+  it('keeps an undated mobile version alongside dated sales and curated versions', async () => {
+    await setStorageItem('epicAndroidCheck', true);
+    await setStorageItem(SKIPPED_GAMES_KEY, { [key]: skippedAt });
+    const fetchMock = epicSources({
+      curated: curatedAnswer(slug),
+      sales: datedSales(laterStart),
+      mobile: () => new Response(JSON.stringify({ data: [{ type: 'freeGame', offers: [{ content: {
+        title: 'The same product on Android',
+        mapping: { slug },
+        purchase: [{ purchaseType: 'Claim', purchaseStateEffectiveDate: laterStart }],
+      } }] }] })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { runner, opened } = wiringRunner();
+
+    await runner.getEpicGamesList(true);
+
+    await expectSkippedWithoutClaim(opened);
+    expect(requestedHosts(fetchMock)).toContain('egs-platform-service.store.epicgames.com');
+  });
+
+  it('expires only when all versions start later and still opens one tab and records one attempt', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { [key]: skippedAt });
+    vi.stubGlobal('fetch', epicSources({
+      curated: curatedAnswer(slug),
+      sales: datedSales(laterStart, '2026-12-02T00:00:00.000Z'),
+    }));
+    const { runner, opened } = wiringRunner();
+
+    await runner.getEpicGamesList(true);
+
+    expect(await getSkippedGames()).toEqual({});
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(opened).toHaveBeenCalledWith(`${epicLink(slug)}?lang=en-US`, 'claimGames');
+    expect(Object.keys((await getStorageItem<Record<string, string>>('epicClaimAttempts')) ?? {}))
+      .toEqual([epicLink(slug)]);
+    const listed = await getStorageItem<{ link: string; description?: string }[]>('epicGames');
+    expect(listed).toHaveLength(1);
+    expect(listed?.[0].description).not.toBe('from the store search');
+    expect(await getStorageItem('epicClaimed')).toEqual([]);
+  });
+
+  it('does not prune any skip when an extra source fails despite a later curated start', async () => {
+    const skipped = { [key]: skippedAt, 'epic:p/missing-source-product': skippedAt };
+    await setStorageItem(SKIPPED_GAMES_KEY, skipped);
+    vi.stubGlobal('fetch', epicSources({
+      curated: curatedAnswer(slug),
+      sales: () => new Response('', { status: 400 }),
+    }));
+    const { runner, opened } = wiringRunner();
+
+    await expect(runner.getEpicGamesList(true)).rejects.toBeInstanceOf(StoreChangedError);
+
+    expect(await getSkippedGames()).toEqual(skipped);
+    expect(opened).not.toHaveBeenCalled();
+    expect(await getStorageItem('epicClaimAttempts')).toEqual({});
+  });
+});
+
 // The captcha warning's "Try again" (see HealthStatus).
 describe('retryEpicClaim', () => {
   beforeEach(() => {

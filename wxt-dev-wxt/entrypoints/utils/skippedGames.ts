@@ -2,6 +2,7 @@ import {getStorageItem, setStorageItem} from "@/entrypoints/hooks/useStorage.ts"
 import {FreeGame} from "@/entrypoints/types/freeGame.ts";
 import {Platforms} from "@/entrypoints/enums/platforms.ts";
 import {epicProductKey} from "@/entrypoints/utils/epicGames.ts";
+import {parseGameDate} from "@/entrypoints/utils/gameDates.ts";
 
 // The games the user pressed "Skip" on: no claim tab opens for them again
 // while the store still lists them. Purely the user's own choice — nothing
@@ -42,8 +43,8 @@ const PLATFORM_IDS: Record<Platforms, string> = {
     [Platforms.PrimeGaming]: "prime",
 };
 
-// The identity a game is skipped under, or null when it has none (an Epic
-// fallback link to the free-games hub, which no single game owns): such a game
+// The identity a game is skipped under, or null when it has none (an Epic or
+// GOG fallback to a shared store page, which no single game owns): such a game
 // can't be skipped, since skipping it would skip every game that shares the
 // link.
 export function skipKey(game: FreeGame): string | null {
@@ -60,6 +61,16 @@ export function skipKey(game: FreeGame): string | null {
     if (game.platform === Platforms.PrimeGaming) {
         const path = lunaPath(game.link);
         return path === null ? null : `${platformId}:${path}`;
+    }
+    if (game.platform === Platforms.GOG) {
+        try {
+            // Missing slugs fall back to the shared homepage. Locales, queries
+            // and fragments cannot turn that page into a product identity.
+            const {pathname} = new URL(game.link);
+            if (/^\/(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})*)?\/?$/i.test(pathname)) return null;
+        } catch {
+            return null;
+        }
     }
     return `${platformId}:${game.link}`;
 }
@@ -101,7 +112,8 @@ export function withoutSkippedGames(games: FreeGame[], skipped: Readonly<Skipped
 
 // The record without the entries for games this platform no longer lists. Only
 // that platform's entries are looked at: a store whose list is being pruned
-// says nothing about the others'.
+// says nothing about the others'. A still-listed key expires only when every
+// version has a reliable start strictly later than its skip timestamp.
 export function pruneSkippedGames(
     skipped: Readonly<SkippedGames>,
     platform: Platforms,
@@ -110,9 +122,27 @@ export function pruneSkippedGames(
     const platformId = PLATFORM_IDS[platform];
     if (!platformId) return { ...skipped };
     const prefix = `${platformId}:`;
-    const live = new Set(listed.map(skipKey).filter((key): key is string => key !== null));
+    const listedByKey = new Map<string, FreeGame[]>();
+    for (const game of listed) {
+        if (game.platform !== platform) continue;
+        const key = skipKey(game);
+        if (key === null) continue;
+        const versions = listedByKey.get(key) ?? [];
+        versions.push(game);
+        listedByKey.set(key, versions);
+    }
     return Object.fromEntries(
-        Object.entries(skipped).filter(([key]) => !key.startsWith(prefix) || live.has(key))
+        Object.entries(skipped).filter(([key, timestamp]) => {
+            if (!key.startsWith(prefix)) return true;
+            const versions = listedByKey.get(key);
+            if (!versions) return false;
+            const skippedAt = parseGameDate(timestamp);
+            if (skippedAt === null) return true;
+            return !versions.every((game) => {
+                const start = parseGameDate(game.startDate);
+                return start !== null && start.getTime() > skippedAt.getTime();
+            });
+        })
     );
 }
 

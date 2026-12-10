@@ -81,6 +81,49 @@ describe('skipKey', () => {
   });
 });
 
+describe('GOG fallback skip identities', () => {
+  it('gives different title-only giveaways no shared homepage key', () => {
+    const first = game({ title: 'First giveaway', platform: Platforms.GOG, link: 'https://www.gog.com/' });
+    const second = game({ title: 'Second giveaway', platform: Platforms.GOG, link: 'https://www.gog.com/' });
+    expect(skipKey(first)).toBeNull();
+    expect(skipKey(second)).toBeNull();
+    expect(withoutSkippedGames([first, second], {
+      'gog:https://www.gog.com/': '2026-12-01T00:00:00.000Z',
+    })).toEqual([first, second]);
+  });
+
+  it('gives homepages no identity from a locale, query or fragment', () => {
+    for (const link of [
+      'https://www.gog.com',
+      'https://www.gog.com/?giveaway=first#product',
+      'https://www.gog.com/en/',
+      'https://www.gog.com/en?giveaway=second#claim',
+      'https://www.gog.com/zh-CN/',
+      'https://www.gog.com/zh-TW?product=123#giveaway',
+      'https://gog.com/de/',
+      'https://www.gog.com/pt-BR/?id=123',
+      'https://www.gog.com/EN',
+      'https://www.gog.com/ZH-cn/?giveaway=third#claim',
+    ]) {
+      expect(skipKey(game({ platform: Platforms.GOG, link })), link).toBeNull();
+    }
+  });
+
+  it('preserves the full-link identity of real products', () => {
+    for (const link of [
+      'https://www.gog.com/game/some_game',
+      'https://www.gog.com/en/game/some_game',
+      'https://www.gog.com/zh-CN/game/some_game?source=giveaway#details',
+    ]) {
+      expect(skipKey(game({ platform: Platforms.GOG, link }))).toBe(`gog:${link}`);
+    }
+  });
+
+  it('gives no key to a malformed GOG URL', () => {
+    expect(skipKey(game({ platform: Platforms.GOG, link: 'not a url' }))).toBeNull();
+  });
+});
+
 describe('readSkippedGames', () => {
   it('reads what was stored and drops anything that is not a timestamp', () => {
     expect(readSkippedGames({ 'epic:p/a': '2026-12-11T00:00:00.000Z', 'epic:p/b': 7 }))
@@ -155,6 +198,93 @@ describe('pruneSkippedGames', () => {
   });
 });
 
+describe('pruning giveaway periods', () => {
+  const at = '2026-01-01T12:00:00.000Z';
+  const skipped = { 'epic:p/some-game-0befd9': at };
+  const newStart = '2026-12-01T00:00:00.000Z';
+
+  it('expires a skipped game when its next giveaway starts after the skip', () => {
+    expect(pruneSkippedGames(skipped, Platforms.Epic, [game({ startDate: newStart })])).toEqual({});
+  });
+
+  it('keeps a skip made during or exactly at the start of this giveaway', () => {
+    for (const startDate of ['2026-01-01T00:00:00.000Z', at]) {
+      expect(pruneSkippedGames(skipped, Platforms.Epic, [game({ startDate })])).toEqual(skipped);
+    }
+  });
+
+  it('expires a key only when all listed versions start later, in either order', () => {
+    const listed = [
+      game({ startDate: newStart }),
+      game({
+        link: 'https://store.epicgames.com/zh-CN/p/some-game-0befd9?lang=zh-CN',
+        mobilePlatform: 'android',
+        startDate: '2026-12-02T00:00:00.000Z',
+      }),
+    ];
+    expect(pruneSkippedGames(skipped, Platforms.Epic, listed)).toEqual({});
+    expect(pruneSkippedGames(skipped, Platforms.Epic, [...listed].reverse())).toEqual({});
+  });
+
+  it('keeps a key when any listed version covers the skip, in either order', () => {
+    const listed = [
+      game({ startDate: newStart }),
+      game({ mobilePlatform: 'ios', startDate: '2026-01-01T00:00:00.000Z' }),
+    ];
+    expect(pruneSkippedGames(skipped, Platforms.Epic, listed)).toEqual(skipped);
+    expect(pruneSkippedGames(skipped, Platforms.Epic, [...listed].reverse())).toEqual(skipped);
+  });
+
+  it.each([
+    undefined,
+    '',
+    'not a date',
+    '1970-01-01T00:00:00.000Z',
+    '1969-12-31T23:59:59.000Z',
+  ])('keeps a key when one version has an unreliable start (%s), in either order', (startDate) => {
+    const listed = [game({ startDate: newStart }), game({ startDate })];
+    expect(pruneSkippedGames(skipped, Platforms.Epic, listed)).toEqual(skipped);
+    expect(pruneSkippedGames(skipped, Platforms.Epic, [...listed].reverse())).toEqual(skipped);
+  });
+
+  it('retains a listed key when its stored skip timestamp cannot be compared', () => {
+    const invalid = { 'epic:p/some-game-0befd9': 'invalid timestamp' };
+    expect(pruneSkippedGames(invalid, Platforms.Epic, [game({ startDate: newStart })])).toEqual(invalid);
+  });
+
+  it('compares instants with timezone offsets rather than date strings', () => {
+    const record = { 'epic:p/some-game-0befd9': newStart };
+    expect(pruneSkippedGames(record, Platforms.Epic, [
+      game({ startDate: '2026-12-01T07:00:00+08:00' }),
+    ])).toEqual(record);
+    expect(pruneSkippedGames(record, Platforms.Epic, [
+      game({ startDate: '2026-11-30T20:00:00-05:00' }),
+    ])).toEqual({});
+  });
+
+  it('prunes each product independently and leaves other platforms untouched', () => {
+    const record = {
+      ...skipped,
+      'epic:p/still-current': at,
+      'gog:https://www.gog.com/en/game/another_game': at,
+    };
+    const listed = [
+      game({ startDate: newStart }),
+      game({ link: 'https://store.epicgames.com/en-US/p/still-current' }),
+      game({
+        platform: Platforms.GOG,
+        link: 'https://www.gog.com/en/game/another_game',
+        startDate: newStart,
+      }),
+    ];
+    expect(pruneSkippedGames(record, Platforms.Epic, listed)).toEqual({
+      'epic:p/still-current': at,
+      'gog:https://www.gog.com/en/game/another_game': at,
+    });
+    expect(record['epic:p/some-game-0befd9']).toBe(at);
+  });
+});
+
 describe('concurrent skip updates', () => {
   it('keeps both games when separate claim tabs report skips together', async () => {
     const now = new Date('2026-12-11T10:00:00.000Z');
@@ -205,6 +335,119 @@ describe('concurrent skip updates', () => {
       const now = new Date('2026-12-11T10:00:00.000Z');
       await setGameSkipped('epic:p/b', true, now);
       expect(await getSkippedGames()).toEqual({ 'epic:p/b': now.toISOString() });
+    } finally {
+      set.mockRestore();
+    }
+  });
+});
+
+describe('queued giveaway expiration', () => {
+  const old = '2026-01-01T12:00:00.000Z';
+  const renewed = '2026-12-02T12:00:00.000Z';
+  const listed = [game({ startDate: '2026-12-01T00:00:00.000Z' })];
+
+  it('writes expiration back without changing another platform', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, {
+      'epic:p/some-game-0befd9': old,
+      'gog:https://www.gog.com/en/game/another_game': old,
+    });
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set');
+    try {
+      await pruneStoredSkippedGames(Platforms.Epic, listed);
+      expect(set).toHaveBeenCalledTimes(1);
+      expect(await getSkippedGames()).toEqual({ 'gog:https://www.gog.com/en/game/another_game': old });
+    } finally {
+      set.mockRestore();
+    }
+  });
+
+  it('does not write when one version has an unknown start', async () => {
+    const record = { 'epic:p/some-game-0befd9': old };
+    await setStorageItem(SKIPPED_GAMES_KEY, record);
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set');
+    try {
+      await pruneStoredSkippedGames(Platforms.Epic, [...listed, game({ startDate: 'invalid' })]);
+      expect(set).not.toHaveBeenCalled();
+      expect(await getSkippedGames()).toEqual(record);
+    } finally {
+      set.mockRestore();
+    }
+  });
+
+  it('preserves a renewed skip queued before pruning the next giveaway', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { 'epic:p/some-game-0befd9': old });
+    await Promise.all([
+      setGameSkipped('epic:p/some-game-0befd9', true, new Date(renewed)),
+      pruneStoredSkippedGames(Platforms.Epic, listed),
+    ]);
+    expect(await getSkippedGames()).toEqual({ 'epic:p/some-game-0befd9': renewed });
+  });
+
+  it('keeps a fresh skip queued after pruning an expired giveaway', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { 'epic:p/some-game-0befd9': old });
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set');
+    try {
+      await Promise.all([
+        pruneStoredSkippedGames(Platforms.Epic, listed),
+        setGameSkipped('epic:p/some-game-0befd9', true, new Date(renewed)),
+      ]);
+      expect(set.mock.calls.map(([items]: [Record<string, unknown>]) => items[SKIPPED_GAMES_KEY])).toEqual([
+        {},
+        { 'epic:p/some-game-0befd9': renewed },
+      ]);
+      expect(await getSkippedGames()).toEqual({ 'epic:p/some-game-0befd9': renewed });
+    } finally {
+      set.mockRestore();
+    }
+  });
+
+  it('serializes set, expiring prune, clear and a new skip behind an in-flight write', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const originalSet = fakeBrowser.storage.local.set.bind(fakeBrowser.storage.local);
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set').mockImplementationOnce(async (items: Record<string, unknown>) => {
+      entered();
+      await blocked;
+      await originalSet(items);
+    });
+    const pending = Promise.all([
+      setGameSkipped('epic:p/some-game-0befd9', true, new Date(old)),
+      pruneStoredSkippedGames(Platforms.Epic, listed),
+      clearSkippedGames(),
+      setGameSkipped('gog:https://www.gog.com/en/game/new_game', true, new Date(renewed)),
+    ]);
+    try {
+      await started;
+      expect(set).toHaveBeenCalledTimes(1);
+      release();
+      await pending;
+      expect(set.mock.calls.map(([items]: [Record<string, unknown>]) => items[SKIPPED_GAMES_KEY])).toEqual([
+        { 'epic:p/some-game-0befd9': old },
+        {},
+        {},
+        { 'gog:https://www.gog.com/en/game/new_game': renewed },
+      ]);
+      expect(await getSkippedGames()).toEqual({ 'gog:https://www.gog.com/en/game/new_game': renewed });
+    } finally {
+      release();
+      await pending;
+      set.mockRestore();
+    }
+  });
+
+  it('continues with clear and set after an expiring prune write fails', async () => {
+    await setStorageItem(SKIPPED_GAMES_KEY, { 'epic:p/some-game-0befd9': old });
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set').mockRejectedValueOnce(new Error('prune unavailable'));
+    try {
+      const results = await Promise.allSettled([
+        pruneStoredSkippedGames(Platforms.Epic, listed),
+        clearSkippedGames(),
+        setGameSkipped('epic:p/new', true, new Date(renewed)),
+      ]);
+      expect(results.map((result) => result.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+      expect(await getSkippedGames()).toEqual({ 'epic:p/new': renewed });
     } finally {
       set.mockRestore();
     }
