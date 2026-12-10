@@ -16,7 +16,7 @@ import {
     isEpicUserCheck,
     readEpicPage,
 } from "@/entrypoints/utils/epicPageState.ts";
-import {waitForClaimablePage} from "@/entrypoints/utils/epicClaimStart.ts";
+import {waitForClaimablePage, waitForEpicUserCheck} from "@/entrypoints/utils/epicClaimStart.ts";
 import {
     addCheckoutStep,
     CheckoutTrace,
@@ -168,6 +168,7 @@ export default defineContentScript({
                 // extension or the store, and the warning would only nag.
                 console.warn(`[claimer] Unavailable in this region (${page.evidence}); skipping this game from now on`);
                 await markRegionLocked(page.evidence);
+                await reportHealth();
                 await closeCurrentTab();
                 return;
             }
@@ -253,16 +254,11 @@ export default defineContentScript({
                 await requestTabToFront();
             }
             try {
-                const deadline = since + CAPTCHA_WAIT_MS;
-                let state: EpicPageState = check;
-                while (Date.now() < deadline) {
-                    await wait(1000);
-                    state = readEpicPage(document);
-                    // Signed out too: a header read late can still say so, and
-                    // then nothing on this page is the user's to pass.
-                    if (state.kind === 'get' || state.kind === 'owned' || state.kind === 'signedOut') return state;
-                }
-                return state;
+                return await waitForEpicUserCheck(
+                    { read: () => readEpicPage(document), wait, now: Date.now },
+                    check,
+                    since + CAPTCHA_WAIT_MS,
+                );
             } finally {
                 notice?.remove();
             }

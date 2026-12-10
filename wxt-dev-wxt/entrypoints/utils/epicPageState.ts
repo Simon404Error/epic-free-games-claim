@@ -47,10 +47,10 @@ const MIN_HEADING_LENGTH = 12;
 
 // Epic's own words for an offer it won't sell here (issue #106):
 // "This content is currently unavailable in your platform or region."
-// Matched loosely, since the wording differs by language and Epic has
-// reworded it before; the surrounding checks below decide whether it counts.
+// Claim pages are forced to English upstream. Require a platform or region:
+// a generic "currently unavailable" may only be a temporary store error.
 const REGION_TEXT =
-    /currently unavailable|not available in your (country|region)|unavailable in your (platform|region|country)|not (sold|offered) in your (country|region)/i;
+    /not available in your (country|region)|unavailable in your (platform|region|country)|not (sold|offered) in your (country|region)/i;
 // The buy button's label while an offer is unavailable.
 const UNAVAILABLE_BUTTON_LABELS = new Set(["unavailable", "not available"]);
 
@@ -77,10 +77,12 @@ export function readEpicPageContent(doc: Document): EpicPageState {
     const button = findEpicGetButton(doc);
     if (button) return { kind: "get", button };
     if (isEpicGameOwned(doc)) return { kind: "owned" };
+    // Store navigation (such as its search field) cannot pass a product gate.
+    const content = doc.querySelector<HTMLElement>("main") ?? doc.body ?? doc;
     const label = buyButtonLabel(doc);
     if (label === null) {
         // No buy button at all, but the page says why: still a region block.
-        const locked = regionLockEvidence(doc.body ?? doc, doc);
+        const locked = regionLockEvidence(content, doc);
         return locked ? { kind: "regionLocked", evidence: locked } : { kind: "unknown" };
     }
     const normalized = label.toLowerCase();
@@ -88,7 +90,7 @@ export function readEpicPageContent(doc: Document): EpicPageState {
     // "Unavailable" on the buy button itself, with Epic's region wording
     // somewhere on the page: the offer is not sold here.
     if (UNAVAILABLE_BUTTON_LABELS.has(normalized)) {
-        const locked = regionLockEvidence(doc.body ?? doc, doc);
+        const locked = regionLockEvidence(content, doc);
         return locked ? { kind: "regionLocked", evidence: locked } : { kind: "otherButton", label };
     }
     return { kind: "otherButton", label };
@@ -107,21 +109,36 @@ export function readEpicPageContent(doc: Document): EpicPageState {
 // the game's title, and a game whose own name contains "unavailable" would
 // otherwise decide this alone.
 function regionLockEvidence(root: HTMLElement | Document, doc: Document): string | null {
-    const text = renderedText(root);
+    let text = renderedText(root);
+    const gate = doc.querySelector<HTMLElement>(CONTENT_GATE_SELECTOR);
+    const title = root === gate ? gate?.getAttribute("aria-label")?.trim() : null;
+    if (title && Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6"))
+        .some((heading) => heading.textContent?.trim() === title)) {
+        text = text.replace(title, "");
+    }
     if (!REGION_TEXT.test(text)) return null;
     if (hasUserActionToPass(root, doc)) return null;
     return firstMatchingLine(text) ?? "region";
 }
 
 // Whether the page holds something the user can act on: a field of any kind,
-// an enabled button or link, or a disabled button that clearly wants input
-// (a date-of-birth gate's "Continue"). A dead offer's page has none.
+// an enabled button, or a verification link. A blocked offer's store/legal
+// navigation does not help the user pass it.
 function hasUserActionToPass(root: HTMLElement | Document, doc: Document): boolean {
     if (root.querySelector("input, textarea, select")) return true;
     const gate = doc.querySelector<HTMLElement>(CONTENT_GATE_SELECTOR);
     if (gate) {
         if (gate.querySelector("input, textarea, select")) return true;
         if (Array.from(gate.querySelectorAll("button")).some((button) => !button.disabled)) return true;
+        if (Array.from(gate.querySelectorAll<HTMLAnchorElement>("a[href]")).some((link) => {
+            const href = link.getAttribute("href")?.trim() ?? "";
+            // Verification links can pass a gate. Store navigation and legal
+            // links are also shown on offers that are blocked for good.
+            if (!href || href === "#" || /^javascript:/i.test(href)) return false;
+            return !/^(back to store|view our privacy policy)$/i.test(link.textContent?.trim() ?? "")
+                && !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(href)
+                && !/privacy|terms|legal/i.test(href);
+        })) return true;
     }
     return false;
 }

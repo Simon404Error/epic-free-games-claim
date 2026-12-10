@@ -139,6 +139,33 @@ describe('readEpicPage', () => {
       expect(state).toEqual({ kind: 'otherButton', label: 'Unavailable' });
     });
 
+    it('does not turn a temporary availability error into a permanent skip', () => {
+      const gate = regionGate('This content is currently unavailable. Please try again later.');
+
+      expect(readEpicPage(page(gate)).kind).toBe('gate');
+    });
+
+    it('keeps a gate with a verification link actionable', () => {
+      const gate = `<section data-testid="content-gate"><p>This content is not available in your region until your age is verified.</p>` +
+        `<a href="/verify-age">Verify age</a></section>`;
+
+      expect(readEpicPage(page(gate)).kind).toBe('gate');
+    });
+
+    it('ignores store search outside the product content when reading a non-gate restriction', () => {
+      const doc = page(`<header><input type="search" placeholder="Search store"></header>` +
+        `<main><p>This content is currently unavailable in your platform or region.</p>${buyButton('Unavailable')}</main>`);
+
+      expect(readEpicPage(doc).kind).toBe('regionLocked');
+    });
+
+    it('does not use only a game title as region-lock evidence while a gate hydrates', () => {
+      const gate = `<section data-testid="content-gate" aria-label="Unavailable in your region">` +
+        `<h5>Unavailable in your region</h5><p>Checking your age...</p></section>`;
+
+      expect(readEpicPage(page(gate)).kind).toBe('gate');
+    });
+
     // A game whose own name contains the wording must not decide it: on a
     // gate the game's title is the heading, so it is skipped.
     it('does not let the game\'s own title decide it on a gate', () => {
