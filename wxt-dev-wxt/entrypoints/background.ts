@@ -91,6 +91,14 @@ import {
   loadEpicExtraGames,
 } from "@/entrypoints/utils/epicExtras.ts";
 import {
+  getSkippedGames,
+  isGameSkipped,
+  isSkipKey,
+  pruneStoredSkippedGames,
+  setGameSkipped,
+  withoutSkippedGames,
+} from "@/entrypoints/utils/skippedGames.ts";
+import {
   ALARM_NAME,
   areDatesDifferent,
   didEnoughTimePass,
@@ -603,8 +611,13 @@ export const background = {
   // claimIndieGalaFreebies).
   async claimGames(games: FreeGame[], shouldContinue: () => Promise<boolean> = async () => true) {
     // Filter BEFORE the badge and the tab loop: each game costs a tab plus a
-    // spacing wait, and the badge must count what we actually claim.
-    const claimable = await this.filterByReviewThreshold(games);
+    // spacing wait, and the badge must count what we actually claim. A game the
+    // user pressed "Skip" on opens no tab either, so it's dropped here, the one
+    // place every store's claim passes through.
+    const claimable = withoutSkippedGames(
+        await this.filterByReviewThreshold(games),
+        await getSkippedGames()
+    );
     if (claimable.length === 0) return;
 
     // Prime Gaming's internal offers all share one claim page — the content
@@ -768,6 +781,13 @@ export const background = {
       });
     } else if (request.action === "retryEpicClaim") {
       await this.unlessRunning(() => this.retryEpicClaim());
+    } else if (request.action === "setGameSkipped") {
+      // The popup's Skip toggle (see skippedGames.ts). The key names the game,
+      // so a malformed one is dropped rather than written to storage.
+      const key = request.data?.key;
+      if (!isSkipKey(key)) return;
+      await setGameSkipped(key, request.data?.skipped === true);
+      await logActivity(`${request.data?.skipped === true ? "skipped" : "un-skipped"} a game (${key})`);
     } else if (request.action === "claimFreeGames") {
       if (request.data?.loggedIn === false) return;
       const games: FreeGame[] = await this.filterAccessibleGames(request.data.freeGames);
@@ -1039,17 +1059,25 @@ export const background = {
     const claimedKeys = isComplete ? storedClaimed.filter((key) => listedKeys.has(key)) : storedClaimed;
     await setStorageItem(EPIC_CLAIMED_KEY, claimedKeys);
 
+    // Same pruning, same reason, for the games the user skipped: an entry
+    // outlives its giveaway otherwise, and says nothing about the game when
+    // it is free again (see skippedGames.ts).
+    if (isComplete) await pruneStoredSkippedGames(Platforms.Epic, listed);
+
     if (!force && (await getStorageItem<LoginState>(LOGIN_STATE_KEYS[Platforms.Epic])) === false) {
       await logActivity(`${Platforms.Epic}: signed out, so no claim tab opened`);
       return;
     }
 
     // A game whose claim tab is still open (left for the user on a captcha)
-    // is theirs to finish; another tab would only pile up next to it.
+    // is theirs to finish; another tab would only pile up next to it. A skipped
+    // game is left out here, before the attempt is recorded, so a run never
+    // counts a claim it won't make as one it tried.
     const openKeys = await this.openEpicProductKeys();
+    const skipped = await getSkippedGames();
     const pending = listed.filter((game) => {
       const key = epicProductKey(game.link) ?? "";
-      return !claimedKeys.includes(key) && !openKeys.has(key);
+      return !claimedKeys.includes(key) && !openKeys.has(key) && !isGameSkipped(game, skipped);
     });
     const now = new Date();
     const attempts = (await getStorageItem<ClaimAttempts>("epicClaimAttempts")) ?? {};
@@ -1122,6 +1150,7 @@ export const background = {
     // The whole current list, so the popup's in-library marks stay current
     // on runs that find nothing new.
     await setStorageItem('steamGames', gamesArr);
+    await pruneStoredSkippedGames(Platforms.Steam, gamesArr);
   },
 
   // Never throws: ownership only adds the in-library marks and spares a claim
@@ -1150,6 +1179,7 @@ export const background = {
     const lookup = await fetchGiveaway((input, init) => this.fetchStore(input, init));
     // No giveaway running clears the last one from the popup.
     await setStorageItem("gogGames", lookup.game ? [lookup.game] : []);
+    await pruneStoredSkippedGames(Platforms.GOG, lookup.game ? [lookup.game] : []);
     if (lookup.unauthorized) {
       throw new SignedOutError("GOG giveaway status requires a signed-in session");
     }
@@ -1213,6 +1243,7 @@ export const background = {
     // The popup's list only: what's claimed is the claim tabs' record.
     const listed: FreeGame[] = freebies.map((f) => f.game);
     await setStorageItem("indieGalaGames", listed);
+    await pruneStoredSkippedGames(Platforms.IndieGala, listed);
     if (shouldClaim) await this.claimIndieGalaFreebies(listed, force);
   },
 
@@ -1476,6 +1507,7 @@ export const background = {
     const listed = offers.map((offer) => offer.game);
     // Same as Epic/Steam: persisted regardless, so the popup lists what's live.
     await setStorageItem("primeGamingGames", listed);
+    await pruneStoredSkippedGames(Platforms.PrimeGaming, listed);
     // loadPrimeOffers only succeeds with per-user claim state, which only a
     // signed-in session gets; and an "ok" lookup is never a no-Prime one.
     await recordLoginState(Platforms.PrimeGaming, true);

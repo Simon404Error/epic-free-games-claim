@@ -1,0 +1,134 @@
+import {getStorageItem, setStorageItem} from "@/entrypoints/hooks/useStorage.ts";
+import {FreeGame} from "@/entrypoints/types/freeGame.ts";
+import {Platforms} from "@/entrypoints/enums/platforms.ts";
+import {epicProductKey} from "@/entrypoints/utils/epicGames.ts";
+
+// The games the user pressed "Skip" on: no claim tab opens for them again
+// while the store still lists them. Purely the user's own choice — nothing
+// here decides what a store offers.
+//
+// Keyed by a stable identity rather than the link, since a link can carry a
+// locale or a regional host (Epic's ?lang, Prime's Luna site) that changes
+// without the game changing. Pruned to what's still listed on every run, so an
+// entry can't outlive its giveaway: skipping this week's freebie says nothing
+// about the same game when it is free again months later.
+
+export const SKIPPED_GAMES_KEY = "skippedGames";
+
+// What a game is called in storage: "<platform>:<identity>".
+export type SkippedGames = Record<string, string>;
+
+// Kept short and stable: these are written to storage and read back by
+// whichever version is installed later, so they must not be renamed.
+const PLATFORM_IDS: Record<Platforms, string> = {
+    [Platforms.Steam]: "steam",
+    [Platforms.Epic]: "epic",
+    [Platforms.GOG]: "gog",
+    [Platforms.IndieGala]: "indiegala",
+    [Platforms.PrimeGaming]: "prime",
+};
+
+// The identity a game is skipped under, or null when it has none (an Epic
+// fallback link to the free-games hub, which no single game owns): such a game
+// can't be skipped, since skipping it would skip every game that shares the
+// link.
+export function skipKey(game: FreeGame): string | null {
+    const platformId = PLATFORM_IDS[game.platform];
+    if (!platformId || !game.link) return null;
+    if (game.platform === Platforms.Epic) {
+        const productKey = epicProductKey(game.link);
+        return productKey ? `${platformId}:${productKey}` : null;
+    }
+    // Prime Gaming's link is rewritten to the user's own Luna site on every
+    // run (see onLunaSite), and Amazon redirects between them, so the host
+    // would change under a link that names the same offer: the path is what
+    // does not.
+    if (game.platform === Platforms.PrimeGaming) {
+        const path = lunaPath(game.link);
+        return path === null ? null : `${platformId}:${path}`;
+    }
+    return `${platformId}:${game.link}`;
+}
+
+// An offer's path on any Luna site, query dropped; null for a link outside
+// them (which the claim could not open as a claims page anyway).
+function lunaPath(link: string): string | null {
+    try {
+        const url = new URL(link);
+        if (url.hostname !== "luna.amazon.com" && !/^luna\.amazon\.[a-z.]+$/.test(url.hostname)) return null;
+        return url.pathname.replace(/\/+$/, "") || "/";
+    } catch {
+        return null;
+    }
+}
+
+export function readSkippedGames(stored: unknown): SkippedGames {
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    const entries = Object.entries(stored as Record<string, unknown>)
+        .filter((entry): entry is [string, string] => typeof entry[1] === "string");
+    return Object.fromEntries(entries);
+}
+
+export async function getSkippedGames(): Promise<SkippedGames> {
+    return readSkippedGames(await getStorageItem<unknown>(SKIPPED_GAMES_KEY));
+}
+
+// Whether the user has skipped this game.
+export function isGameSkipped(game: FreeGame, skipped: Readonly<SkippedGames>): boolean {
+    const key = skipKey(game);
+    return key !== null && key in skipped;
+}
+
+// The games a claim may still open a tab for.
+export function withoutSkippedGames(games: FreeGame[], skipped: Readonly<SkippedGames>): FreeGame[] {
+    if (Object.keys(skipped).length === 0) return games;
+    return games.filter((game) => !isGameSkipped(game, skipped));
+}
+
+// The record without the entries for games this platform no longer lists. Only
+// that platform's entries are looked at: a store whose list is being pruned
+// says nothing about the others'.
+export function pruneSkippedGames(
+    skipped: Readonly<SkippedGames>,
+    platform: Platforms,
+    listed: readonly FreeGame[]
+): SkippedGames {
+    const platformId = PLATFORM_IDS[platform];
+    if (!platformId) return { ...skipped };
+    const prefix = `${platformId}:`;
+    const live = new Set(listed.map(skipKey).filter((key): key is string => key !== null));
+    return Object.fromEntries(
+        Object.entries(skipped).filter(([key]) => !key.startsWith(prefix) || live.has(key))
+    );
+}
+
+// Prunes the stored record to `listed`, writing it back only when that
+// dropped something: a run must never overwrite the popup's toggle with the
+// same entries it just read.
+export async function pruneStoredSkippedGames(platform: Platforms, listed: readonly FreeGame[]): Promise<void> {
+    const stored = await getSkippedGames();
+    const pruned = pruneSkippedGames(stored, platform, listed);
+    if (Object.keys(pruned).length !== Object.keys(stored).length) {
+        await setStorageItem(SKIPPED_GAMES_KEY, pruned);
+    }
+}
+
+// Adds or removes one game. Never throws: the popup's toggle must not fail the
+// popup, and a lost write only costs the user a second click.
+export async function setGameSkipped(key: string, isSkipped: boolean, now: Date = new Date()): Promise<void> {
+    const stored = await getSkippedGames();
+    const next = {...stored};
+    if (isSkipped) next[key] = now.toISOString();
+    else delete next[key];
+    await setStorageItem(SKIPPED_GAMES_KEY, next);
+}
+
+// Only what skipKey() could have produced, so a malformed message can't put
+// arbitrary keys in storage.
+export function isSkipKey(value: unknown): value is string {
+    if (typeof value !== "string") return false;
+    const separator = value.indexOf(":");
+    if (separator <= 0) return false;
+    const platformId = value.slice(0, separator);
+    return Object.values(PLATFORM_IDS).includes(platformId) && value.length > separator + 1;
+}
