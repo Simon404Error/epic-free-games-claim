@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "Dans la bibliothèque"
   },
+  "gamesRestoreSkipped": {
+    "message": "Rétablir les jeux ignorés"
+  },
   "gameSkip": {
     "message": "Ignorer",
     "description": "Sur un jeu de l'onglet Jeux gratuits : bouton qui empêche l'extension de le récupérer, donc sans onglet ni alerte pour lui. Un mot court."

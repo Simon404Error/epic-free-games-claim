@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "Na biblioteca"
   },
+  "gamesRestoreSkipped": {
+    "message": "Restaurar jogos ignorados"
+  },
   "gameSkip": {
     "message": "Ignorar",
     "description": "Em um jogo da aba Jogos grátis: botão que impede a extensão de resgatá-lo, então não abre aba nem mostra aviso por ele. Uma palavra curta."

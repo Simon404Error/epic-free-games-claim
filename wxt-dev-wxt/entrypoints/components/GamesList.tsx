@@ -26,6 +26,7 @@ function GamesList() {
     // Read-only and live too: the toggle handler writes it through the
     // background, and this must show the answer without a reopen.
     const skipped = readSkippedGames(useStorageValue<unknown>(SKIPPED_GAMES_KEY));
+    const hasSkippedGames = Object.keys(skipped).length > 0;
     // Only what is free now or soon: a stored list can still hold giveaways
     // that have ended (see withoutEnded).
     const freeGames = withoutEnded([...epicGames, ...primeGamingGames, ...steamGames, ...gogGames, ...indieGalaGames]);
@@ -48,7 +49,7 @@ function GamesList() {
 
     function sendMessage(request: MessageRequest) {
         browser.runtime.sendMessage(request).catch((e: unknown) =>
-            console.error("Toggling a game's skip failed:", e));
+            console.error("Updating skipped games failed:", e));
     }
 
     function renderList(games: FreeGame[]) {
@@ -70,6 +71,19 @@ function GamesList() {
         <div className="tab-content">
             <PendingRedemptions/>
 
+            {(freeGames.length > 0 || futureGames.length > 0 || hasSkippedGames) && (
+                <div className="filter-bar">
+                    {(freeGames.length > 0 || futureGames.length > 0) && (
+                        <PlatformFilter visiblePlatforms={visiblePlatforms} onChange={setVisiblePlatforms}/>
+                    )}
+                    {hasSkippedGames && (
+                        <button type="button" className="link-button"
+                                onClick={() => sendMessage({target: "background", action: "clearSkippedGames"})}>
+                            {t("gamesRestoreSkipped")}
+                        </button>
+                    )}
+                </div>
+            )}
             {freeGames.length === 0 && futureGames.length === 0 ? (
                 <div className="empty-state">
                     <p>{t("gamesEmpty")}</p>
@@ -77,9 +91,6 @@ function GamesList() {
                 </div>
             ) : (
                 <>
-                    <div className="filter-bar">
-                        <PlatformFilter visiblePlatforms={visiblePlatforms} onChange={setVisiblePlatforms}/>
-                    </div>
                     {filteredGames.length === 0 && filteredFutureGames.length === 0 && (
                         <p className="empty-state">{t("gamesFilterEmpty")}</p>
                     )}

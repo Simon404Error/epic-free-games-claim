@@ -1,11 +1,12 @@
 // @vitest-environment node
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { fakeBrowser } from 'wxt/testing';
 import { getStorageItem, setStorageItem } from '@/entrypoints/hooks/useStorage';
 import { Platforms } from '@/entrypoints/enums/platforms';
 import { FreeGame } from '@/entrypoints/types/freeGame';
 import {
   SKIPPED_GAMES_KEY,
+  clearSkippedGames,
   getSkippedGames,
   isGameSkipped,
   isSkipKey,
@@ -151,6 +152,62 @@ describe('pruneSkippedGames', () => {
     const listed = [game({ link: 'https://store.epicgames.com/en-US/free-games' })];
 
     expect(pruneSkippedGames(skipped, Platforms.Epic, listed)).toEqual({});
+  });
+});
+
+describe('concurrent skip updates', () => {
+  it('keeps both games when separate claim tabs report skips together', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+    await Promise.all([
+      setGameSkipped('epic:p/a', true, now),
+      setGameSkipped('epic:p/b', true, now),
+    ]);
+
+    expect(await getSkippedGames()).toEqual({
+      'epic:p/a': now.toISOString(),
+      'epic:p/b': now.toISOString(),
+    });
+  });
+
+  it('does not restore expired entries when a skip overlaps pruning', async () => {
+    const at = '2026-12-11T10:00:00.000Z';
+    await setStorageItem(SKIPPED_GAMES_KEY, { 'epic:p/expired': at });
+    await Promise.all([
+      pruneStoredSkippedGames(Platforms.Epic, []),
+      setGameSkipped('gog:https://www.gog.com/giveaway/1', true, new Date(at)),
+    ]);
+
+    expect(await getSkippedGames()).toEqual({ 'gog:https://www.gog.com/giveaway/1': at });
+  });
+
+  it('finishes restoring all games after an earlier skip write', async () => {
+    await Promise.all([
+      setGameSkipped('epic:p/a', true),
+      clearSkippedGames(),
+    ]);
+    expect(await getSkippedGames()).toEqual({});
+  });
+
+  it('keeps a new skip made after restoring all games', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+    await setGameSkipped('epic:p/a', true, now);
+    await Promise.all([
+      clearSkippedGames(),
+      setGameSkipped('epic:p/b', true, now),
+    ]);
+    expect(await getSkippedGames()).toEqual({ 'epic:p/b': now.toISOString() });
+  });
+
+  it('continues processing skips after a storage write fails', async () => {
+    const set = vi.spyOn(fakeBrowser.storage.local, 'set').mockRejectedValueOnce(new Error('storage unavailable'));
+    try {
+      await expect(setGameSkipped('epic:p/a', true)).rejects.toThrow('storage unavailable');
+      const now = new Date('2026-12-11T10:00:00.000Z');
+      await setGameSkipped('epic:p/b', true, now);
+      expect(await getSkippedGames()).toEqual({ 'epic:p/b': now.toISOString() });
+    } finally {
+      set.mockRestore();
+    }
   });
 });
 

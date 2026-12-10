@@ -14,6 +14,8 @@ import {GOG_HOME_URL, fetchGiveaway} from "@/entrypoints/utils/gogGiveaway.ts";
 
 // When getGogGamesList last opened a claim tab, and for which giveaway.
 type GogClaimAttempt = { title: string; at: string };
+// Background-only retry marker; the popup keeps showing this game normally.
+type SteamListedGame = FreeGame & { retryAfterSkip?: string };
 import {markSteamOwned, parseSteamOwnedApps, STEAM_USERDATA_URL} from "@/entrypoints/utils/steamOwnership.ts";
 import {
   ClaimReport,
@@ -91,6 +93,7 @@ import {
   loadEpicExtraGames,
 } from "@/entrypoints/utils/epicExtras.ts";
 import {
+  clearSkippedGames,
   getSkippedGames,
   isGameSkipped,
   isSkipKey,
@@ -178,6 +181,28 @@ const PROBLEM_BADGE_COLOR = "#d9534f";
 // start one at the same moment (a grant wakes the worker), and two overlapping
 // syncs would both try to register the same script id.
 let contentScriptSync: Promise<void> = Promise.resolve();
+
+// Keep a popup restore and a completed list refresh from overwriting each
+// other's Steam retry metadata. Network requests and claim tabs stay outside
+// this short storage-only queue.
+let steamListWrites: Promise<void> = Promise.resolve();
+let steamRestoreSequence = 0;
+
+function updateSteamList(update: (listed: SteamListedGame[]) => SteamListedGame[] | null): Promise<void> {
+  const write = steamListWrites.then(async () => {
+    const next = update((await getStorageItem<SteamListedGame[]>("steamGames")) ?? []);
+    if (next !== null) await setStorageItem("steamGames", next);
+  });
+  steamListWrites = write.catch(() => undefined);
+  return write;
+}
+
+function pendingSteamRestores(listed: readonly SteamListedGame[]): Map<string, string> {
+  return new Map(listed.flatMap((game) => {
+    const key = skipKey(game);
+    return key && game.retryAfterSkip ? [[key, game.retryAfterSkip] as const] : [];
+  }));
+}
 
 export const background = {
   // Set by claimGames() during a run so getFreeGamesList's finally block
@@ -638,6 +663,9 @@ export const background = {
         await logActivity(`${game.platform}: stopped after a claim tab found the account signed out; ${uniqueByLink.length - i} not opened`);
         break;
       }
+      // The user can skip a later game during the spacing wait. The initial
+      // list fixes the badge's planned count, but each tab uses the live skip.
+      if (isGameSkipped(game, await getSkippedGames())) continue;
       this.claimTabsThisRun++;
       // One unreachable tab (404 product page, content script never injected,
       // navigation error) must not cancel the remaining claims.
@@ -782,11 +810,18 @@ export const background = {
       });
     } else if (request.action === "retryEpicClaim") {
       await this.unlessRunning(() => this.retryEpicClaim());
+    } else if (request.action === "clearSkippedGames") {
+      await this.requeueRestoredSteamGames(Object.keys(await getSkippedGames()));
+      await clearSkippedGames();
+      await logActivity("restored all skipped games");
     } else if (request.action === "setGameSkipped") {
       // The popup's Skip toggle (see skippedGames.ts). The key names the game,
       // so a malformed one is dropped rather than written to storage.
       const key = request.data?.key;
       if (!isSkipKey(key)) return;
+      if (request.data?.skipped !== true && key in (await getSkippedGames())) {
+        await this.requeueRestoredSteamGames([key]);
+      }
       await setGameSkipped(key, request.data?.skipped === true);
       await logActivity(`${request.data?.skipped === true ? "skipped" : "un-skipped"} a game (${key})`);
     } else if (request.action === "claimFreeGames") {
@@ -1122,6 +1157,24 @@ export const background = {
     return new Set(tabs.map((tab) => epicProductKey(tab.url ?? "")).filter((key): key is string => key !== null));
   },
 
+  // Steam's list is also its already-seen record. Restoring a skipped game
+  // makes just that unowned entry eligible once more without removing its
+  // visible card, ownership marks, or the ordinary already-seen entries.
+  async requeueRestoredSteamGames(keys: readonly string[]) {
+    const restored = new Set(keys.filter((key) => key.startsWith("steam:")));
+    if (restored.size === 0) return;
+    const retryAfterSkip = `${Date.now()}:${++steamRestoreSequence}`;
+    await updateSteamList((listed) => {
+      let changed = false;
+      const next = listed.map((game) => {
+        if (game.claimed || !restored.has(skipKey(game) ?? "")) return game;
+        changed = true;
+        return { ...game, retryAfterSkip };
+      });
+      return changed ? next : null;
+    });
+  },
+
   async getSteamGamesList(shouldClaim: boolean = true) {
     // Credentialed so the page carries the user's own header — an anonymous
     // request could never show a session.
@@ -1142,10 +1195,12 @@ export const background = {
     // The result list is there but empty: nothing is free now, so the last
     // giveaway is over and leaves the popup.
     if (!parsed) {
-      await setStorageItem("steamGames", []);
+      await updateSteamList(() => []);
+      await pruneStoredSkippedGames(Platforms.Steam, []);
       return;
     }
-    const currFreeGames: FreeGame[] = await getStorageItem("steamGames") || [];
+    const currFreeGames = (await getStorageItem<SteamListedGame[]>("steamGames")) ?? [];
+    const restored = pendingSteamRestores(currFreeGames);
     const owned = await this.loadSteamOwnedApps();
     // Without an answer the last known marks stand, rather than every game
     // reading as not owned until the next run.
@@ -1155,13 +1210,22 @@ export const background = {
 
     // A game already on the account gets no claim tab: there's nothing to add.
     const newGames: FreeGame[] = gamesArr.filter(game =>
-        !game.claimed && !currFreeGames.some(g => g?.title === game?.title)
+        !game.claimed && (restored.has(skipKey(game) ?? "") || !currFreeGames.some(g => g?.title === game?.title))
     );
 
     if (shouldClaim && newGames.length > 0) await this.claimGames(newGames);
-    // The whole current list, so the popup's in-library marks stay current
-    // on runs that find nothing new.
-    await setStorageItem('steamGames', gamesArr);
+    // Consume only the restore token this run saw. A popup can restore the
+    // same game again while the ownership lookup or a claim is in flight.
+    const skipped = await getSkippedGames();
+    await updateSteamList((latest) => {
+      const pending = pendingSteamRestores(latest);
+      return gamesArr.map((game) => {
+        const key = skipKey(game) ?? "";
+        const token = pending.get(key);
+        const keepRetry = token && (!shouldClaim || isGameSkipped(game, skipped) || token !== restored.get(key));
+        return !game.claimed && keepRetry ? { ...game, retryAfterSkip: token } : game;
+      });
+    });
     await pruneStoredSkippedGames(Platforms.Steam, gamesArr);
   },
 

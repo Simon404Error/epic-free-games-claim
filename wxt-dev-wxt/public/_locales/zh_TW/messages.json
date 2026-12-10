@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "已在收藏庫"
   },
+  "gamesRestoreSkipped": {
+    "message": "恢復已跳過遊戲"
+  },
   "gameSkip": {
     "message": "跳過",
     "description": "免費遊戲分頁中某個遊戲上的按鈕：跳過它，擴充功能不再領取該遊戲，也不為它開分頁或警告。"

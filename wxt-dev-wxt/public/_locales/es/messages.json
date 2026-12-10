@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "En la biblioteca"
   },
+  "gamesRestoreSkipped": {
+    "message": "Restaurar juegos omitidos"
+  },
   "gameSkip": {
     "message": "Omitir",
     "description": "En un juego de la pestaña Juegos gratis: botón que hace que la extensión no lo reclame, así que no abre una pestaña ni muestra avisos por él. Una palabra corta."

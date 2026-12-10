@@ -18,6 +18,20 @@ export const SKIPPED_GAMES_KEY = "skippedGames";
 // What a game is called in storage: "<platform>:<identity>".
 export type SkippedGames = Record<string, string>;
 
+// The background is the sole writer. Serialize its read/modify/write operations:
+// claim tabs, popup clicks and list pruning can arrive at the same moment.
+let writes: Promise<void> = Promise.resolve();
+
+function updateSkippedGames(update: (stored: SkippedGames) => SkippedGames | null): Promise<void> {
+    const write = writes.then(async () => {
+        const next = update(await getSkippedGames());
+        if (next !== null) await setStorageItem(SKIPPED_GAMES_KEY, next);
+    });
+    // Report this failure to its caller, but let later updates keep working.
+    writes = write.catch(() => undefined);
+    return write;
+}
+
 // Kept short and stable: these are written to storage and read back by
 // whichever version is installed later, so they must not be renamed.
 const PLATFORM_IDS: Record<Platforms, string> = {
@@ -105,22 +119,27 @@ export function pruneSkippedGames(
 // Prunes the stored record to `listed`, writing it back only when that
 // dropped something: a run must never overwrite the popup's toggle with the
 // same entries it just read.
-export async function pruneStoredSkippedGames(platform: Platforms, listed: readonly FreeGame[]): Promise<void> {
-    const stored = await getSkippedGames();
-    const pruned = pruneSkippedGames(stored, platform, listed);
-    if (Object.keys(pruned).length !== Object.keys(stored).length) {
-        await setStorageItem(SKIPPED_GAMES_KEY, pruned);
-    }
+export function pruneStoredSkippedGames(platform: Platforms, listed: readonly FreeGame[]): Promise<void> {
+    return updateSkippedGames((stored) => {
+        const pruned = pruneSkippedGames(stored, platform, listed);
+        return Object.keys(pruned).length !== Object.keys(stored).length ? pruned : null;
+    });
 }
 
-// Adds or removes one game. Never throws: the popup's toggle must not fail the
-// popup, and a lost write only costs the user a second click.
-export async function setGameSkipped(key: string, isSkipped: boolean, now: Date = new Date()): Promise<void> {
-    const stored = await getSkippedGames();
-    const next = {...stored};
-    if (isSkipped) next[key] = now.toISOString();
-    else delete next[key];
-    await setStorageItem(SKIPPED_GAMES_KEY, next);
+// Shares the queue with toggles and pruning, so an older write cannot undo a
+// popup's request to restore every game.
+export function clearSkippedGames(): Promise<void> {
+    return updateSkippedGames(() => ({}));
+}
+
+// Adds or removes one game without overwriting another concurrent update.
+export function setGameSkipped(key: string, isSkipped: boolean, now: Date = new Date()): Promise<void> {
+    return updateSkippedGames((stored) => {
+        const next = {...stored};
+        if (isSkipped) next[key] = now.toISOString();
+        else delete next[key];
+        return next;
+    });
 }
 
 // Only what skipKey() could have produced, so a malformed message can't put

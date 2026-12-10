@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "已在库中"
   },
+  "gamesRestoreSkipped": {
+    "message": "恢复已跳过游戏"
+  },
   "gameSkip": {
     "message": "跳过",
     "description": "免费游戏标签页中某个游戏上的按钮：跳过它，扩展不再领取该游戏，也不为它开标签页或报警告。"

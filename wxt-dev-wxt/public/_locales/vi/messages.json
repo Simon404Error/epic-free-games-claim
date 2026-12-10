@@ -395,6 +395,9 @@
   "gameInLibrary": {
     "message": "Đã có trong thư viện"
   },
+  "gamesRestoreSkipped": {
+    "message": "Khôi phục game đã bỏ qua"
+  },
   "gameSkip": {
     "message": "Bỏ qua",
     "description": "Trên một game trong tab Game miễn phí: nút để tiện ích không nhận game đó, nên không mở tab và không báo lỗi cho nó. Một từ ngắn."
